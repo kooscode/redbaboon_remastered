@@ -1,0 +1,112 @@
+// The console around the game on XODK (platform.h): the debug output, the settings in a save the dashboard lists
+// ("Settings", E:\UDATA\<title ID>\), the video modes the console offers (SDL's display modes) and launching.
+#include "platform/platform.h"
+
+#include <SDL3/SDL.h>
+#include <xodk.hpp>
+
+#include <stdio.h>
+#include <string.h>
+
+#include <string>
+
+namespace platform {
+
+namespace {
+
+// The save and the settings file in it (its bytes: settings_file.cpp).
+constexpr const char* SAVE_NAME = "Settings";
+constexpr const char* SETTINGS_FILE = "settings.bin";
+// The game's own XBE, which a restart launches again.
+constexpr const char* OWN_IMAGE = "D:\\default.xbe";
+
+// The video modes' sizes, in VideoMode's order.
+constexpr int MODE_WIDTHS[static_cast<int>(VideoMode::COUNT)] = {640, 1280, 1920};
+constexpr int MODE_HEIGHTS[static_cast<int>(VideoMode::COUNT)] = {480, 720, 1080};
+
+// The save's file path, or an empty string when the save could not be opened.
+std::string SettingsPath()
+{
+    std::string folder;
+    xodk::console::saves::SaveResult result = xodk::console::saves::OpenSave(SAVE_NAME, &folder);
+    if (result != xodk::console::saves::SaveResult::SUCCESS) {
+        char line[96];
+        snprintf(line, sizeof(line), "RedBaboon: settings save: %s",
+                 xodk::console::saves::DescribeSaveResult(result));
+        Log(line);
+        return std::string();
+    }
+    return folder + SETTINGS_FILE;
+}
+
+} // namespace
+
+void Log(const char* text)
+{
+    xodk::debug::output::Print("%s\n", text);
+}
+
+Settings LoadSettings()
+{
+    std::string path = SettingsPath();
+    if (path.empty())
+        return Settings();
+    FILE* file = fopen(path.c_str(), "rb");
+    if (file == nullptr)
+        return Settings();
+    // One byte more than a file can hold, so a longer file does not read as a settings file.
+    uint8_t bytes[SETTINGS_FILE_SIZE + 1] = {};
+    int read = static_cast<int>(fread(bytes, 1, sizeof(bytes), file));
+    fclose(file);
+    Settings settings;
+    static_cast<void>(DecodeSettings(bytes, read, settings));
+    return settings;
+}
+
+bool SaveSettings(const Settings& settings)
+{
+    std::string path = SettingsPath();
+    if (path.empty())
+        return false;
+    FILE* file = fopen(path.c_str(), "wb");
+    if (file == nullptr)
+        return false;
+    uint8_t bytes[SETTINGS_FILE_SIZE];
+    EncodeSettings(settings, bytes);
+    size_t written = fwrite(bytes, 1, sizeof(bytes), file);
+    bool closed = fclose(file) == 0;
+    return written == sizeof(bytes) && closed;
+}
+
+bool VideoModeOffered(VideoMode mode)
+{
+    if (mode == VideoMode::P480)
+        return true;
+    // 1080i does not fit: its framebuffers (12.7 MB at 16 bits, double buffered) leave too little of the 64 MB for the
+    // game's textures and meshes, and the load runs out of memory. The game stays at 720p or below.
+    if (mode == VideoMode::I1080)
+        return false;
+    int index = static_cast<int>(mode);
+    int count = 0;
+    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &count);
+    bool offered = false;
+    for (int i = 0; i < count && modes != nullptr; i++) {
+        if (modes[i]->w == MODE_WIDTHS[index] && modes[i]->h == MODE_HEIGHTS[index])
+            offered = true;
+    }
+    SDL_free(modes);
+    return offered;
+}
+
+void RestartGame()
+{
+    if (!xodk::title::LaunchTitle(OWN_IMAGE, nullptr))
+        Log("RedBaboon: the restart did not launch D:\\default.xbe");
+}
+
+void QuitToDashboard()
+{
+    xodk::title::LaunchDashboard(xodk::title::DashboardPage::MAIN);
+}
+
+} // namespace platform
