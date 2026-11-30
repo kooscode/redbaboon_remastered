@@ -13,6 +13,16 @@ You are Captain "Red" Baboon, a scarred ace in a heavy crimson fighter. The Silv
 raiding Isla Platano: shoot them down with your machine guns ("bananas", the squadron calls them) and rockets, fly the
 canyon past the ancient idols, and bring down their war zeppelin, the Silverback.
 
+## Try it now
+
+Download the latest build from [Releases](https://github.com/kooscode/redbaboon_remastered/releases/latest):
+
+- **xemu:** `RedBaboon.iso`. Load it with Machine > Load Disc. Turn on xemu's "Use DSP" audio setting, or the reverb,
+  equalisers and radio effects are not heard; for 720p, set the AV pack to HDTV and turn the HD modes on in the dashboard.
+- **Xbox:** `default.xbe`. Copy it into a folder of its own on the console (e.g. `F:\Games\RedBaboon\default.xbe`) and
+  start it from your dashboard. 720p and 1080i need the HDTV AV pack and the dashboard's HD settings; otherwise it runs at
+  480p.
+
 ## Remastered on XODK
 
 <a href="https://github.com/kooscode/xodk"><img src="docs/images/made_with_xodk.svg" width="240" align="right" alt="Made with XODK"></a>
