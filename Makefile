@@ -18,15 +18,15 @@
 # here or in local.mk (not in git). XODK needs LLVM 21 (its README).
 
 # The game's version: the title screen, the debug log and the XBE certificate (dashboards) show it.
-VERSION = 1.00
+VERSION = 1.01
 
 ROOT := $(realpath $(CURDIR))
 BUILD := $(ROOT)/build
 -include $(ROOT)/local.mk
-XODK_VERSION := 0.1.0
+XODK_VERSION := 0.1.1
 XODK_SDK_ZIP := xodk_v$(XODK_VERSION)_linux_x86_64
 XODK_SDK_URL := https://github.com/kooscode/xodk/releases/download/v$(XODK_VERSION)/$(XODK_SDK_ZIP).zip
-XODK_SDK_SHA256 := b9167c4bf1268cafb97fb8a329f4dd432bdcffc934c6f38098a81f66bc5927e7
+XODK_SDK_SHA256 := 4aa8d2c74603238c58fce8428a105f0d6a2ffda3b97cf241ee9811f8ef7a1864
 XODK_SDK_DIR := $(ROOT)/third_party/xodk_sdk
 XODK_SDK ?= $(XODK_SDK_DIR)/$(XODK_SDK_ZIP)/xodk
 OXOS_DIR ?= $(realpath $(ROOT)/../OXOS)

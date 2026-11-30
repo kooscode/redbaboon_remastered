@@ -125,19 +125,21 @@ The full list is in [docs/design.md](docs/design.md) §3; the game shows it too,
 
 ## Building
 
-The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.0,
+The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.1,
 from [XODK's releases](https://github.com/kooscode/xodk/releases). It needs LLVM 21 (on Ubuntu 26.04:
 `sudo apt install clang-21 lld-21 llvm-21`). Once:
 
 ```sh
 git submodule update --init   # OXOS, for the xemu rig
-make                          # the first build downloads XODK 0.1.0 into third_party/xodk_sdk, checks it, then builds
+make                          # the first build downloads XODK 0.1.1 into third_party/xodk_sdk, checks it, then builds
 ```
 
 The download uses `curl`, or `gh` with your GitHub login when that fails; with the zip already at hand,
-`make XODK_ZIP=xodk_v0.1.0_linux_x86_64.zip`. A zip whose SHA-256 does not match is deleted and the build stops. To build against another XODK SDK (one you unzipped yourself, or an XODK source tree's `build/sdk/xodk`
-when working on XODK itself), set `XODK_SDK` to the folder that holds `xodk.mk`, in a `local.mk` next to the Makefile
-(not in git) or on the command line.
+`make XODK_ZIP=xodk_v0.1.1_linux_x86_64.zip`. A zip whose SHA-256 does not match is deleted and the build stops.
+
+To build against another XODK SDK (one you unzipped yourself, or an XODK source tree's `build/sdk/xodk` when working on
+XODK itself), set `XODK_SDK` to the folder that holds `xodk.mk`, in a `local.mk` next to the Makefile (not in git) or on
+the command line.
 
 | Command | What it does |
 |---|---|
