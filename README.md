@@ -125,13 +125,13 @@ The full list is in [docs/design.md](docs/design.md) §3; the game shows it too,
 
 ## Building
 
-The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.1,
+The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.14,
 from [XODK's releases](https://github.com/kooscode/xodk/releases). It needs LLVM 21 (on Ubuntu 26.04:
 `sudo apt install clang-21 lld-21 llvm-21`). Once:
 
 ```sh
 git submodule update --init   # OXOS, for the xemu rig
-make                          # the first build downloads XODK 0.1.1 into third_party/xodk_sdk, checks it, then builds
+make                          # the first build downloads XODK 0.1.14 into third_party/xodk_sdk, checks it, then builds
 ```
 
 The download uses `curl`, or `gh` with your GitHub login when that fails; with the zip already at hand,

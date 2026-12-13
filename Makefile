@@ -23,10 +23,10 @@ VERSION = 1.01
 ROOT := $(realpath $(CURDIR))
 BUILD := $(ROOT)/build
 -include $(ROOT)/local.mk
-XODK_VERSION := 0.1.1
+XODK_VERSION := 0.1.14
 XODK_SDK_ZIP := xodk_v$(XODK_VERSION)_linux_x86_64
 XODK_SDK_URL := https://github.com/kooscode/xodk/releases/download/v$(XODK_VERSION)/$(XODK_SDK_ZIP).zip
-XODK_SDK_SHA256 := 3949b1fbf064bd0b4898e7d8ae0c24169c8b02a3636f74f285cff276bac57bce
+XODK_SDK_SHA256 := 895f8cb2e728f1355ce6da1dd6d696e5a1b39ea0f3185187d6eaf7e2cfe97199
 XODK_SDK_DIR := $(ROOT)/third_party/xodk_sdk
 XODK_SDK ?= $(XODK_SDK_DIR)/$(XODK_SDK_ZIP)/xodk
 OXOS_DIR ?= $(realpath $(ROOT)/../OXOS)
