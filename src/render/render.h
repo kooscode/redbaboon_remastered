@@ -371,9 +371,13 @@ constexpr uint32_t INK = 0xFF1A1410;
 void DrawTextShadow(float x, float y, float scale, uint32_t color, const char* text, uint32_t shadow = INK);
 
 // Ends the frame: the draws recorded since BeginFrame go to the GPU (the 3D scene in two depth ranges, near and far,
-// so 16-bit depth stays precise from the cockpit to the horizon, then the overlay), and the frame is shown at a
+// so depth stays precise from the cockpit to the horizon, then the overlay), and the frame is shown at a
 // vertical blank (never tears, never shows a half-drawn frame).
 void EndFrame();
+
+// The start's transition (from the previous title's last frame, the dashboard's or this game's own before a restart,
+// into the loading reel) is still playing: its render targets hold 7.2 MB at 720p until it ends, about 1.2 s in.
+bool StartTransitionPlaying();
 
 // What the draws recorded from now on belong to, for the frame's counters by stage (FrameStats.stages). The game
 // sets it before each part of the world; BeginFrame starts at OTHER. REFLECTION is not set by the game: it holds

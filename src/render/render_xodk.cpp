@@ -1,6 +1,6 @@
 // Renderer on XODK's OpenGL 1.5 (render.h; docs/design.md §5): lit, textured, fogged meshes, the sky dome with the
 // sun, the moon and the stars, billboards, streaks and beams, rain and the 2D overlay, in 16-bit colour (R5G6B5,
-// dithered by the GPU) with a 16-bit depth buffer.
+// dithered by the GPU) with a 24-bit depth buffer and 8 of stencil (Z24S8, for the GPU's Z-cull).
 //
 // How it drives the GPU:
 //   - Three ARB vertex programs (lit 3D, unlit 3D, 2D) do the transform, sun lighting, rim and the fog toward the
@@ -9,7 +9,7 @@
 //     parameters set once per pass, a draw sets its model matrix and material.
 //   - The frame is recorded, not drawn, as the game calls DrawMesh, DrawBillboards and the rest; EndFrame plays it
 //     back. The 3D scene plays in two depth ranges, each with its own projection and half of the depth buffer (the
-//     near one in front): Z16 has 65536 steps, which one 1 m to 7 km range spreads far too thinly at a distance; two
+//     near one in front): one 1 m to 7 km range spreads the depth buffer's steps far too thinly at a distance; two
 //     ranges keep both the plane in front of the camera and the shoreline 3 km away free of z-fighting. The near
 //     range's opaque draws go first, so the far range's pixels behind them are never shaded; then the far range, then
 //     the near range's blended draws. A draw goes to each range its bounding sphere reaches.
@@ -27,6 +27,8 @@
 #include <GL/glext.h>
 #include <SDL3/SDL.h>
 #include <xodk.hpp>
+#include <xodk/graphics/gl/frame_statistics.hpp>
+#include <xodk/graphics/gl/transitions.hpp>
 
 #include <stddef.h>
 #include <stdio.h>
@@ -51,6 +53,16 @@ constexpr int OVERLAY_HEIGHT = 480;
 constexpr int MODE_WIDTHS[static_cast<int>(platform::VideoMode::COUNT)] = {640, 1280, 1920};
 constexpr int MODE_HEIGHTS[static_cast<int>(platform::VideoMode::COUNT)] = {480, 720, 1080};
 constexpr const char* MODE_NAMES[static_cast<int>(platform::VideoMode::COUNT)] = {"480p", "720p", "1080i"};
+
+// The staging ring for client arrays (XODK_GL_STAGING_BYTES): the smallest XODK keeps a whole region for, as no draw
+// uses client arrays.
+constexpr const char* STAGING_BYTES = "524288";
+// The frame statistics' report (frame, CPU and GPU time by pass, draws, free memory): one line this often.
+constexpr float STATISTICS_REPORT_SECONDS = 5.0f;
+// The start: the previous title's last frame (the dashboard's, or the game's own before a restart) opens onto the
+// loading reel in an iris, as a 1930s serial opens its scenes, over this many seconds.
+constexpr float START_TRANSITION_SECONDS = 1.2f;
+constexpr xodk::graphics::gl::TransitionEffect START_TRANSITION_EFFECT = xodk::graphics::gl::TransitionEffect::IRIS;
 
 // The depth ranges (metres in front of the camera) the 3D scene is drawn in (PlayScene). The far range starts a little
 // before the near one ends, so no crack opens at the seam.
@@ -1181,6 +1193,29 @@ bool gpuProfile = false;
 GLuint profileQuery = 0;
 // The sea's reflection is being drawn: parts are culled against the view mirrored in the sea (PartVisible).
 bool mirrored = false;
+
+// XODK's frame statistics: frame, CPU and GPU time (by pass: GL_TIMESTAMP queries, read frames later, so nothing
+// waits), draws, push buffer waits and free memory, logged every STATISTICS_REPORT_SECONDS. Null if it could not be made.
+xodk::graphics::gl::FrameStatistics* frameStatistics = nullptr;
+
+// The start's transition from the previous title's last frame (null when there was none, or once it has played) and
+// how far it has gone (0 to 1), stepped by the time between frames.
+xodk::graphics::gl::Transition* startTransition = nullptr;
+float startTransitionProgress = 0.0f;
+uint64_t startTransitionLast = 0;
+
+// A pass of the frame statistics (a string literal) starts, or the open one ends; nothing without the statistics.
+void BeginPass(const char* name)
+{
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginPass(frameStatistics, name);
+}
+
+void EndPass()
+{
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::EndPass(frameStatistics);
+}
 
 // Slow-frame log and load times.
 uint64_t lastFrameEnd = 0;
@@ -3199,8 +3234,12 @@ void PlayScene()
     bool hasSea = false;
     for (const Command& c : commands)
         hasSea = hasSea || c.kind == CommandKind::SEA;
-    if (hasSea)
+    // (No reflection while the start's transition draws into its target: the loading reel has no sea, and the
+    // reflection pass ends by binding the window.)
+    if (hasSea && startTransition == nullptr) {
+        BeginPass("reflection");
         PlayReflection();
+    }
     // The two depth ranges share the depth buffer, the near one in its front part: the near range's opaque draws go
     // first, so whatever of the far range they hide fails the depth test before it is shaded; then the far range
     // (its opaque draws, the sky behind them where they left the buffer clear, the rest as recorded), then the
@@ -3209,6 +3248,7 @@ void PlayScene()
     const DepthRange near = {NEAR_RANGE_START, RANGE_SPLIT};
     Mat4 farViewProj = view * Projection(far.nearZ, far.farZ);
     Mat4 nearViewProj = view * Projection(near.nearZ, near.farZ);
+    BeginPass("opaque");
     glDepthRange(0.0, NEAR_DEPTH_SHARE);
     SetEnvMatrix(ENV_VIEW_PROJ, nearViewProj);
     for (const Command& c : commands) {
@@ -3222,6 +3262,7 @@ void PlayScene()
             PlayMeasured(c, far, c.stage);
     }
     // The sky's depth just short of the far plane: clip z = w x SKY_DEPTH, behind everything drawn.
+    BeginPass("sky");
     Mat4 sky = farViewProj;
     for (int row = 0; row < 4; row++)
         sky.m[row][2] = sky.m[row][3] * SKY_DEPTH;
@@ -3233,6 +3274,7 @@ void PlayScene()
         behind.depthTest = true;
         PlayMeasured(behind, far, c.stage);
     }
+    BeginPass("blended");
     SetEnvMatrix(ENV_VIEW_PROJ, farViewProj);
     for (const Command& c : commands) {
         if (!Opaque(c) && !c.background)
@@ -3245,6 +3287,7 @@ void PlayScene()
             PlayMeasured(c, near, c.stage);
     }
     glDepthRange(0.0, 1.0);
+    EndPass();
 }
 
 void PlayOverlay()
@@ -3407,17 +3450,23 @@ platform::VideoMode ChooseMode(platform::VideoMode wanted)
 
 bool OpenWindow(platform::VideoMode mode)
 {
-    // 16-bit colour (R5G6B5, which the GPU dithers: GL_DITHER is on by default) and a 16-bit depth buffer: half the
-    // memory traffic of 32-bit for every pixel drawn, blended or depth-tested (XODK's sdk/README.md).
+    // 16-bit colour (R5G6B5, which the GPU dithers: GL_DITHER is on by default): half the memory traffic of 32-bit
+    // for every pixel drawn or blended. Depth is 24 bits with 8 of stencil (Z24S8): the NV2A culls hidden pixels
+    // before shading them (Z-cull) only on a 24-bit depth buffer (XODK's PERFORMANCE.md section 4; with Z16 XODK
+    // turns the culling off, as Z16 culls pixels of equal depth). The scene draws its opaque parts nearest first and
+    // the sky last for it. The stencil is never drawn; it costs 1.75 MB more than Z16 at 720p.
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 5);
     SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 6);
     SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 5);
     SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     // Triple buffering.
     SDL_SetHint(SDL_HINT_VIDEO_DOUBLE_BUFFER, "0");
+    // Every draw reads a vertex buffer object, so the staging ring for client arrays is never used: 512 KB of it
+    // instead of the default 2 MB gives the GPU heap 1.5 MB back (XODK's PERFORMANCE.md section 11).
+    SDL_SetHint("XODK_GL_STAGING_BYTES", STAGING_BYTES);
 #ifdef REDBABOON_PUSH_BUFFER_KB
     // A larger push buffer, so the processor can build the next frame while the GPU draws this one.
     if (!xodk::graphics::gpu::SetPushBufferSize(static_cast<size_t>(REDBABOON_PUSH_BUFFER_KB) * 1024))
@@ -3447,7 +3496,7 @@ bool OpenWindow(platform::VideoMode mode)
     bool interlaced = SDL_GetBooleanProperty(SDL_GetDisplayProperties(SDL_GetPrimaryDisplay()),
                                              "XODK.display.interlaced", false);
     char line[160];
-    snprintf(line, sizeof(line), "render: %s, %d x %d %s, 16-bit colour, %s, overlay %d x %d, framebuffers %u KB",
+    snprintf(line, sizeof(line), "render: %s, %d x %d %s, 16-bit colour, Z24S8, %s, overlay %d x %d, framebuffers %u KB",
              MODE_NAMES[index], pixelWidth, pixelHeight, interlaced ? "interlaced" : "progressive",
              wide ? "16:9" : "4:3", overlayWidth, OVERLAY_HEIGHT,
              static_cast<unsigned>(xodk::graphics::gpu::GetFramebufferBytes() / 1024));
@@ -4284,6 +4333,46 @@ int TextWidth(float scale, const char* text)
     return static_cast<int>((longest * GLYPH_ADVANCE - (GLYPH_ADVANCE - GLYPH_WIDTH)) * scale + 0.5f);
 }
 
+namespace {
+
+// The frame statistics' report as one line through Log (the debug output and the log file).
+void LogFrameReport()
+{
+    char line[512];
+    xodk::graphics::gl::FormatFrameReport(xodk::graphics::gl::GetLastFrameReport(frameStatistics), "render: frames",
+                                          line, sizeof(line));
+    Log(line);
+}
+
+// The start's transition at this frame: the effect from the previous title's last frame to the frame just drawn into
+// its new screen, eased in and out, stepped by the time between frames (at most 0.1 s, so a slow first frame does not
+// skip it); freed, with its 7.2 MB (at 720p) of render targets, once it has played.
+void DrawStartTransition()
+{
+    xodk::graphics::gl::EndScreen(startTransition);
+    uint64_t now = SDL_GetTicksNS();
+    if (startTransitionLast != 0) {
+        float dt = std::min(static_cast<float>(now - startTransitionLast) / 1e9f, 0.1f);
+        startTransitionProgress = std::min(startTransitionProgress + dt / START_TRANSITION_SECONDS, 1.0f);
+    }
+    startTransitionLast = now;
+    float t = startTransitionProgress;
+    float eased = t * t * (3.0f - 2.0f * t);
+    xodk::graphics::gl::DrawTransition(startTransition, START_TRANSITION_EFFECT, eased);
+    if (startTransitionProgress >= 1.0f) {
+        xodk::graphics::gl::DestroyTransition(startTransition);
+        startTransition = nullptr;
+        Log("render: start transition done");
+    }
+}
+
+} // namespace
+
+bool StartTransitionPlaying()
+{
+    return startTransition != nullptr;
+}
+
 void EndFrame()
 {
     ServicePending(FRAME_UPLOAD_MS);
@@ -4300,6 +4389,9 @@ void EndFrame()
                         dynamicVertices.data(), GL_STREAM_DRAW_ARB);
         state.arrayBuffer = 0xFFFFFFFFu;
     }
+    // While the start's transition plays, the frame is drawn into its new screen, and the effect into the window.
+    if (startTransition != nullptr)
+        xodk::graphics::gl::BeginNewScreen(startTransition);
     Vec3 clear = environment.skyHorizon;
     glClearColor(clear.x, clear.y, clear.z, 1.0f);
     glDepthMask(GL_TRUE);
@@ -4312,15 +4404,23 @@ void EndFrame()
     SetFrameConstants(camera.position);
     if (frameOpen)
         PlayScene();
+    BeginPass("overlay");
     PlayOverlay();
+    EndPass();
+    if (startTransition != nullptr)
+        DrawStartTransition();
     frameStats.submitMs = MillisecondsSince(submitStart);
     // The push buffer's wait counter is in processor cycles (733 MHz).
     constexpr float CYCLES_PER_MILLISECOND = 733000.0f;
     frameStats.pushWaitMs =
         static_cast<float>(xodk::graphics::gpu::GetPushBufferStatistics().waitCycles - pushWaitStart) / CYCLES_PER_MILLISECOND;
+    if (frameStatistics != nullptr && xodk::graphics::gl::EndFrame(frameStatistics))
+        LogFrameReport();
     uint64_t swapStart = SDL_GetTicksNS();
     SDL_GL_SwapWindow(window);
     frameStats.gpuWaitMs = MillisecondsSince(swapStart);
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginFrame(frameStatistics);
     frameStats.flipWaitMs = frameStats.gpuWaitMs;
     lastStats = frameStats;
     LogSlowFrame();
@@ -4362,6 +4462,9 @@ bool Init(const platform::Settings& settings)
         Log(line);
         return false;
     }
+    // The previous title's last frame, for the start's transition: taken before the window, which frees it.
+    xodk::graphics::video::PreviousTitleFrame previousFrame = {};
+    bool hasPreviousFrame = xodk::graphics::video::TakePreviousTitleFrame(&previousFrame);
     platform::VideoMode mode = ChooseMode(settings.video);
     if (!OpenWindow(mode) && (mode == platform::VideoMode::P480 || !OpenWindow(platform::VideoMode::P480)))
         return false;
@@ -4370,6 +4473,29 @@ bool Init(const platform::Settings& settings)
         strstr(extensions, "GL_NV_register_combiners") == nullptr) {
         Log("render: the GL lacks GL_ARB_vertex_program or GL_NV_register_combiners");
         return false;
+    }
+    if (hasPreviousFrame) {
+        startTransition = xodk::graphics::gl::CreateTransition();
+        if (startTransition != nullptr && !xodk::graphics::gl::SetPreviousTitleScreen(startTransition, previousFrame)) {
+            xodk::graphics::gl::DestroyTransition(startTransition);
+            startTransition = nullptr;
+        }
+        char line[160];
+        snprintf(line, sizeof(line), "render: previous title's frame %d x %d at %d bits: %s", previousFrame.width,
+                 previousFrame.height, previousFrame.bitsPerPixel,
+                 startTransition != nullptr ? "start transition" : "no memory for the start transition");
+        xodk::graphics::video::ReleasePreviousTitleFrame();
+        Log(line);
+        // The previous title's frame at once, so the screen holds it (rather than black) while the sound starts and the
+        // loading reel's first textures load: the transition at 0, its new screen cleared.
+        if (startTransition != nullptr) {
+            xodk::graphics::gl::BeginNewScreen(startTransition);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            xodk::graphics::gl::EndScreen(startTransition);
+            xodk::graphics::gl::DrawTransition(startTransition, START_TRANSITION_EFFECT, 0.0f);
+            SDL_GL_SwapWindow(window);
+        }
     }
     programs[static_cast<int>(Program::LIT)] = LoadProgram("lit", LIT_PROGRAM);
     programs[static_cast<int>(Program::UNLIT)] = LoadProgram("unlit", UNLIT_PROGRAM);
@@ -4403,6 +4529,12 @@ bool Init(const platform::Settings& settings)
     ApplySettings(settings);
     commands.reserve(512);
     dynamicVertices.reserve(MAX_DYNAMIC_VERTICES);
+    xodk::graphics::gl::FrameStatisticsSettings statisticsSettings;
+    statisticsSettings.reportSeconds = STATISTICS_REPORT_SECONDS;
+    statisticsSettings.printToDebugOutput = false;  // LogFrameReport writes it, to the log file as well
+    frameStatistics = xodk::graphics::gl::CreateFrameStatistics(statisticsSettings);
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginFrame(frameStatistics);
     return whiteTexture != NO_TEXTURE && fontTexture != NO_TEXTURE && sunTexture != NO_TEXTURE &&
            glintTexture != NO_TEXTURE;
 }

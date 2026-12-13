@@ -56,6 +56,12 @@ enum class Screen {
     SOUND_CHECK,      // autoplay.txt's soundcheck=1: the audio's sound check over a still title scene
 };
 
+// The screens' names for the log, in Screen's order.
+constexpr const char* SCREEN_NAMES[] = {"title", "briefing", "playing", "paused", "results", "defeat", "demo",
+                                        "autoplay", "autoplay results", "autoplay briefing", "controls", "options",
+                                        "quitting", "sound check"};
+static_assert(sizeof(SCREEN_NAMES) / sizeof(SCREEN_NAMES[0]) == static_cast<size_t>(Screen::SOUND_CHECK) + 1);
+
 struct App {
     Screen screen = Screen::TITLE;
     float screenTime = 0.0f;  // seconds on the current screen
@@ -662,11 +668,18 @@ void RunLoadingScreen(std::thread& inputThread)
 {
     constexpr float DISSOLVE_TIME = 1.4f;
     constexpr float LOADING_UPLOAD_MS = 10.0f;
-    std::thread loader(LoadInBackground);
+    // The content loads once the start's transition (from the dashboard's last frame) has played and freed its render
+    // targets, 7.2 MB at 720p: the loaded content leaves too little room beside them.
+    std::thread loader;
+    bool loaderStarted = false;
     Uint64 start = SDL_GetTicksNS();
     Uint64 last = start;
     float dissolveStart = -1.0f;
     for (;;) {
+        if (!loaderStarted && !render::StartTransitionPlaying()) {
+            loader = std::thread(LoadInBackground);
+            loaderStarted = true;
+        }
         render::ServiceUploads(LOADING_UPLOAD_MS);
         Uint64 now = SDL_GetTicksNS();
         float time = static_cast<float>(now - start) / 1e9f;
@@ -741,6 +754,11 @@ int main()
     game::ApplySettings(settings);
     RunLoadingScreen(inputThread);
     game::ReleaseIntroArt();
+    // For play-testing (xodk pad): from here the game reads the pads, and each screen it goes to is logged.
+    char ready[64];
+    snprintf(ready, sizeof(ready), "ready, on the %s screen", SCREEN_NAMES[static_cast<int>(app.screen)]);
+    DebugLine(ready);
+    Screen logged = app.screen;
 
     float accumulator = 0.0f;
     Uint64 frequency = SDL_GetPerformanceFrequency();
@@ -779,6 +797,12 @@ int main()
             }
             Step(stepPad);
             accumulator -= game::STEP;
+        }
+        if (app.screen != logged) {
+            logged = app.screen;
+            char line[64];
+            snprintf(line, sizeof(line), "screen: %s", SCREEN_NAMES[static_cast<int>(logged)]);
+            DebugLine(line);
         }
         audio::Update(dt);
         Draw(accumulator / game::STEP);

@@ -286,6 +286,11 @@ void LogMemory()
 {
 }
 
+bool StartTransitionPlaying()
+{
+    return false;
+}
+
 void EndFrame()
 {
     // Nothing to present on the host.
