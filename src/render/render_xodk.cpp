@@ -57,8 +57,10 @@ constexpr const char* MODE_NAMES[static_cast<int>(platform::VideoMode::COUNT)] =
 // The staging ring for client arrays (XODK_GL_STAGING_BYTES): the smallest XODK keeps a whole region for, as no draw
 // uses client arrays.
 constexpr const char* STAGING_BYTES = "524288";
-// The frame statistics' report (frame, CPU and GPU time by pass, draws, free memory): one line this often.
+#ifdef REDBABOON_TRACE
+// A trace build's frame statistics report (frame, CPU and GPU time by pass, draws, free memory): one line this often.
 constexpr float STATISTICS_REPORT_SECONDS = 5.0f;
+#endif
 // The start: the previous title's last frame (the dashboard's, or the game's own before a restart) opens onto the
 // loading reel in an iris, as a 1930s serial opens its scenes, over this many seconds.
 constexpr float START_TRANSITION_SECONDS = 1.2f;
@@ -1194,8 +1196,9 @@ GLuint profileQuery = 0;
 // The sea's reflection is being drawn: parts are culled against the view mirrored in the sea (PartVisible).
 bool mirrored = false;
 
-// XODK's frame statistics: frame, CPU and GPU time (by pass: GL_TIMESTAMP queries, read frames later, so nothing
-// waits), draws, push buffer waits and free memory, logged every STATISTICS_REPORT_SECONDS. Null if it could not be made.
+// XODK's frame statistics, in a trace build (make trace): frame, CPU and GPU time (by pass: GL_TIMESTAMP queries, read
+// frames later, so nothing waits), draws, push buffer waits and free memory, logged every STATISTICS_REPORT_SECONDS.
+// Null in a release build, or if it could not be made.
 xodk::graphics::gl::FrameStatistics* frameStatistics = nullptr;
 
 // The start's transition from the previous title's last frame (null when there was none, or once it has played) and
@@ -4529,12 +4532,15 @@ bool Init(const platform::Settings& settings)
     ApplySettings(settings);
     commands.reserve(512);
     dynamicVertices.reserve(MAX_DYNAMIC_VERTICES);
+#ifdef REDBABOON_TRACE
+    // A trace build only (make trace): the timer queries and the line every 5 s are for measuring.
     xodk::graphics::gl::FrameStatisticsSettings statisticsSettings;
     statisticsSettings.reportSeconds = STATISTICS_REPORT_SECONDS;
     statisticsSettings.printToDebugOutput = false;  // LogFrameReport writes it, to the log file as well
     frameStatistics = xodk::graphics::gl::CreateFrameStatistics(statisticsSettings);
     if (frameStatistics != nullptr)
         xodk::graphics::gl::BeginFrame(frameStatistics);
+#endif
     return whiteTexture != NO_TEXTURE && fontTexture != NO_TEXTURE && sunTexture != NO_TEXTURE &&
            glintTexture != NO_TEXTURE;
 }

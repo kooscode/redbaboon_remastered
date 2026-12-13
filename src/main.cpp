@@ -731,7 +731,11 @@ void RunLoadingScreen(std::thread& inputThread)
 int main()
 {
     char start[48];
+#ifdef REDBABOON_TRACE
+    snprintf(start, sizeof(start), "start, version %s (trace build)", VERSION);
+#else
     snprintf(start, sizeof(start), "start, version %s", VERSION);
+#endif
     DebugLine(start);
     platform::Settings settings = platform::LoadSettings();
     if (!render::Init(settings)) {

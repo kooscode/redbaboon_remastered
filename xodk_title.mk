@@ -12,5 +12,7 @@ XODK_TITLE_ID := RB-001
 XODK_SOURCES := $(sort $(wildcard src/*.cpp src/*/*.cpp))
 XODK_CXXFLAGS_EXTRA := -Isrc -I$(GEN_DIR) -Wall -Wno-unused-function
 XODK_CXXFLAGS_EXTRA += $(if $(PUSH_BUFFER_KB),-DREDBABOON_PUSH_BUFFER_KB=$(PUSH_BUFFER_KB))
+# make trace (TRACE=1): the log file on the console and XODK's frame statistics (docs/design.md §9).
+XODK_CXXFLAGS_EXTRA += $(if $(TRACE),-DREDBABOON_TRACE)
 
 include $(XODK_SDK)/xodk.mk

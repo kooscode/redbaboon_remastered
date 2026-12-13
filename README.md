@@ -174,8 +174,9 @@ to the painted one. `build/preview/portrait.png` and `portrait_16bit.png` show w
   `seed=fixed` in it gives the same mission every run, `weather=storm` and `time=90` a weather and a time of day,
   `difficulty=easy` a difficulty (HARD without it) ([docs/design.md](docs/design.md) §9).
 - **Frame readout:** hold both triggers and click the right stick for the frame, submit and swap times in a corner.
-- **Log file:** the game keeps its latest run's log in `E:\UDATA\<title ID>\log.txt` on the console, with a
-  `render: frames:` line every 5 s (frame, CPU and GPU time by pass, free memory) ([docs/design.md](docs/design.md) §5).
+- **Trace build:** `make trace` builds `build/RedBaboonTrace/default.xbe`, which keeps its latest run's log in
+  `E:\UDATA\52420001\log.txt` on the console (up to 4 MB, made anew each start), with a `render: frames:` line every
+  5 s (frame, CPU and GPU time by pass, free memory). A plain `make` writes no log file ([docs/design.md](docs/design.md) §9).
 
 ## Source layout
 

@@ -1,6 +1,6 @@
-// The console around the game on XODK (platform.h): the debug output and its copy in a log file (log.txt in the
-// game's folder of saves, E:\UDATA\<title ID>\, beside the saves; not a save itself, so the dashboard does not list it),
-// the settings in a save the dashboard lists ("Settings", in that folder), the video modes the console offers (SDL's
+// The console around the game on XODK (platform.h): the debug output and, in a trace build (make trace), its copy in a
+// log file (log.txt in the game's folder of saves, E:\UDATA\<title ID>\, beside the saves; not a save itself, so the
+// dashboard does not list it), the settings in a save the dashboard lists ("Settings", in that folder), the video modes the console offers (SDL's
 // display modes) and launching.
 #include "platform/platform.h"
 
@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef REDBABOON_TRACE
 #include <mutex>
+#endif
 #include <string>
 
 namespace platform {
@@ -23,8 +25,10 @@ constexpr const char* SETTINGS_FILE = "settings.bin";
 // The game's own XBE, which a restart launches again.
 constexpr const char* OWN_IMAGE = "D:\\default.xbe";
 
-// The log file, in the game's folder of saves: the latest run's debug output, for a run with no debugger attached
-// (fetched over FTP from the dashboard). Written up to this many bytes, then one line says it stopped.
+#ifdef REDBABOON_TRACE
+// A trace build's log file, in the game's folder of saves: the latest run's debug output, for a run with no debugger
+// attached (fetched over FTP from the dashboard). Made anew at each start and written up to this many bytes, then one
+// line says it stopped: it never takes more of the disk. A release build writes no file.
 constexpr const char* LOG_FILE = "log.txt";
 constexpr long LOG_FILE_LIMIT = 4 * 1024 * 1024;
 
@@ -34,6 +38,7 @@ std::mutex logMutex;
 FILE* logFile = nullptr;
 bool logFileTried = false;
 long logFileBytes = 0;
+#endif
 
 // The video modes' sizes, in VideoMode's order.
 constexpr int MODE_WIDTHS[static_cast<int>(VideoMode::COUNT)] = {640, 1280, 1920};
@@ -59,6 +64,7 @@ std::string SettingsPath()
 void Log(const char* text)
 {
     xodk::debug::output::Print("%s\n", text);
+#ifdef REDBABOON_TRACE
     std::lock_guard<std::mutex> lock(logMutex);
     if (!logFileTried) {
         // Once, at the first line (a failure here prints to the debug output only, as the file is not open).
@@ -87,6 +93,7 @@ void Log(const char* text)
     // Each line reaches the disk at once, so a crash or a power-off keeps everything before it.
     fflush(logFile);
     logFileBytes += length;
+#endif
 }
 
 Settings LoadSettings()

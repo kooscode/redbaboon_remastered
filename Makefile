@@ -2,6 +2,8 @@
 # writes goes under build/; `make clean` removes it.
 #
 #   make                 the game: build/RedBaboon/default.xbe
+#   make trace           a trace build of the game, build/RedBaboonTrace/default.xbe: it also keeps its log in a file
+#                        on the console and logs XODK's frame statistics (TRACE=1 does the same for iso and xemu)
 #   make iso             build/RedBaboon.iso, an XISO of the game for xemu
 #   make test            build and run the host tests (flight model, mission simulation, crates, seed parser,
 #                        difficulty levels, settings file)
@@ -33,12 +35,15 @@ OXOS_DIR ?= $(realpath $(ROOT)/../OXOS)
 export XODK_SDK OXOS_DIR
 
 GAME_HDRS = $(wildcard $(ROOT)/src/*/*.h)
-GAME_BUILD = $(BUILD)/xodk
+# A trace build (make trace, or TRACE=1) defines REDBABOON_TRACE and has folders of its own, so the release build's
+# objects never mix with it and its XBE is never mistaken for the release one.
+GAME_BUILD = $(BUILD)/xodk$(if $(TRACE),_trace)
+GAME_OUT = $(BUILD)/RedBaboon$(if $(TRACE),Trace)
 GEN_DIR = $(GAME_BUILD)/gen
 XODK_MAKE = $(MAKE) --no-print-directory -C $(ROOT) -f $(ROOT)/xodk_title.mk BUILD=$(GAME_BUILD) GEN_DIR=$(GEN_DIR) \
     XODK_SDK=$(XODK_SDK)
 
-.PHONY: all game iso test audio_render audio_game preview gpu_model xemu clean check_xodk xodk_sdk
+.PHONY: all game trace iso test audio_render audio_game preview gpu_model xemu clean check_xodk xodk_sdk
 all: game
 
 # --- The Xbox title
@@ -110,12 +115,15 @@ game: check_xodk $(PORTRAIT_HEADER)
 	@cmp -s $(VERSION_HEADER).tmp $(VERSION_HEADER) && rm $(VERSION_HEADER).tmp || \
 	    mv $(VERSION_HEADER).tmp $(VERSION_HEADER)
 	+$(XODK_MAKE) all
-	@mkdir -p $(BUILD)/RedBaboon
-	@cp $(GAME_BUILD)/xbox/default.xbe $(BUILD)/RedBaboon/default.xbe
-	python3 -I $(ROOT)/tools/xbe_version.py $(BUILD)/RedBaboon/default.xbe $(VERSION)
+	@mkdir -p $(GAME_OUT)
+	@cp $(GAME_BUILD)/xbox/default.xbe $(GAME_OUT)/default.xbe
+	python3 -I $(ROOT)/tools/xbe_version.py $(GAME_OUT)/default.xbe $(VERSION)
+
+trace:
+	+@$(MAKE) --no-print-directory game TRACE=1
 
 iso: game
-	$(XODK_SDK)/bin/extract-xiso -c $(BUILD)/RedBaboon $(BUILD)/RedBaboon.iso >/dev/null
+	$(XODK_SDK)/bin/extract-xiso -c $(GAME_OUT) $(GAME_OUT).iso >/dev/null
 
 # --- Host programs (g++ or clang on the PC)
 
@@ -200,7 +208,7 @@ $(BUILD)/tools/gpu_model: $(GPU_MODEL_SRCS) $(GAME_HDRS) $(wildcard $(ROOT)/tool
 # --- Rigs
 
 xemu: game
-	python3 -I $(ROOT)/tools/xemu/run.py $(BUILD)/RedBaboon $(ARGS)
+	python3 -I $(ROOT)/tools/xemu/run.py $(GAME_OUT) $(ARGS)
 
 clean:
 	rm -rf $(BUILD)
