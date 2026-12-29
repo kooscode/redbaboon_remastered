@@ -717,7 +717,7 @@ ImageData MakeTerrainIslandMap()
 // A vertex of the terrain, pushed in or out across steep faces by up to CLIFF_PUSH metres (noise over about 40 m),
 // so cliffs break up into facets and their outline is ragged; the gentle ground stays on the height field. The same
 // for every tile at the same sample, so tiles still meet.
-constexpr float CLIFF_PUSH = 4.5f;
+constexpr float CLIFF_PUSH = TERRAIN_CLIFF_PUSH;
 
 static Vec3 CliffVertex(float x, float h, float z, const Vec3& n)
 {

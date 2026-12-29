@@ -32,7 +32,7 @@ enum class Difficulty : uint8_t {
 };
 
 // What the options menu changes. The defaults are the remaster's look: 720p, everything on. The game always draws in
-// 16-bit colour (R5G6B5 with the GPU's dithering, Z16 depth): there is no colour depth to choose.
+// 16-bit colour (R5G6B5 with the GPU's dithering, Z24S8 depth): there is no colour depth to choose.
 struct Settings {
     VideoMode video = VideoMode::P720;
     Quality reflections = Quality::LOW;    // LOW: sky, clouds, island, planes; HIGH: the island's landmarks too

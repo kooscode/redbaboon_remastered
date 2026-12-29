@@ -1,6 +1,6 @@
 // Renderer on XODK's OpenGL 1.5 (render.h; docs/design.md §5): lit, textured, fogged meshes, the sky dome with the
 // sun, the moon and the stars, billboards, streaks and beams, rain and the 2D overlay, in 16-bit colour (R5G6B5,
-// dithered by the GPU) with a 16-bit depth buffer.
+// dithered by the GPU) with a 24-bit depth buffer and 8 of stencil (Z24S8, for the GPU's Z-cull).
 //
 // How it drives the GPU:
 //   - Three ARB vertex programs (lit 3D, unlit 3D, 2D) do the transform, sun lighting, rim and the fog toward the
@@ -9,7 +9,7 @@
 //     parameters set once per pass, a draw sets its model matrix and material.
 //   - The frame is recorded, not drawn, as the game calls DrawMesh, DrawBillboards and the rest; EndFrame plays it
 //     back. The 3D scene plays in two depth ranges, each with its own projection and half of the depth buffer (the
-//     near one in front): Z16 has 65536 steps, which one 1 m to 7 km range spreads far too thinly at a distance; two
+//     near one in front): one 1 m to 7 km range spreads the depth buffer's steps far too thinly at a distance; two
 //     ranges keep both the plane in front of the camera and the shoreline 3 km away free of z-fighting. The near
 //     range's opaque draws go first, so the far range's pixels behind them are never shaded; then the far range, then
 //     the near range's blended draws. A draw goes to each range its bounding sphere reaches.
@@ -22,17 +22,22 @@
 
 #include "render/font_deco.h"
 #include "render/mesh_chunks.h"
+#include "render/bloom.h"
+#include "render/occlusion.h"
 
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <SDL3/SDL.h>
 #include <xodk.hpp>
+#include <xodk/graphics/gl/frame_statistics.hpp>
+#include <xodk/graphics/gl/transitions.hpp>
 
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -51,6 +56,22 @@ constexpr int OVERLAY_HEIGHT = 480;
 constexpr int MODE_WIDTHS[static_cast<int>(platform::VideoMode::COUNT)] = {640, 1280, 1920};
 constexpr int MODE_HEIGHTS[static_cast<int>(platform::VideoMode::COUNT)] = {480, 720, 1080};
 constexpr const char* MODE_NAMES[static_cast<int>(platform::VideoMode::COUNT)] = {"480p", "720p", "1080i"};
+
+// The staging ring for client arrays (XODK_GL_STAGING_BYTES): the smallest XODK keeps a whole region for, as no draw
+// uses client arrays.
+constexpr const char* STAGING_BYTES = "524288";
+#if defined(REDBABOON_TRACE) || defined(REDBABOON_PROFILE)
+// A trace build's frame statistics report (frame, CPU and GPU time by pass, draws, free memory): one line this often.
+#ifdef REDBABOON_PROFILE
+constexpr float STATISTICS_REPORT_SECONDS = 1.5f; // (a still scene changes state every few seconds: autoplay's swap=)
+#else
+constexpr float STATISTICS_REPORT_SECONDS = 5.0f;
+#endif
+#endif
+// The start: the previous title's last frame (the dashboard's, or the game's own before a restart) opens onto the
+// loading reel in an iris, as a 1930s serial opens its scenes, over this many seconds.
+constexpr float START_TRANSITION_SECONDS = 1.2f;
+constexpr xodk::graphics::gl::TransitionEffect START_TRANSITION_EFFECT = xodk::graphics::gl::TransitionEffect::IRIS;
 
 // The depth ranges (metres in front of the camera) the 3D scene is drawn in (PlayScene). The far range starts a little
 // before the near one ends, so no crack opens at the seam.
@@ -174,6 +195,9 @@ constexpr int ENV_RAIN = 16;        // 16-20 in the rain program: drop phase, bo
 constexpr int REFLECTION_WIDTH = 256;
 constexpr int REFLECTION_HEIGHT = 128;
 constexpr float REFLECTION_WOBBLE = 0.022f;
+// The farthest it moves the reflection's image, as the tangent of an angle, for what the island hides of it: a texture
+// is about two units of tangent wide; and a few texels for the filter.
+constexpr float REFLECTION_SWAY = 0.08f;
 constexpr float REFLECTION_WOBBLE_FREQUENCY = 0.045f;
 constexpr int WAVE_TEXTURE_SIZE = 256;
 // The sky's cube map for reflections on metal and glass (its faces' size), remade when the sun moves.
@@ -967,6 +991,7 @@ enum class Combiner {
     SEA,    // all eight stages and the texture shader (SetSeaStages)
     BUMP,   // all eight stages, per-stage constants, a cube map on stage 2 (SetBumpStages)
     TERRAIN, // all eight stages, per-stage constants, four textures (SetTerrainStages)
+    TERRAIN_GROUND, // the same light where there is no rock: six stages, two textures (SetTerrainGroundStages)
 };
 
 // A texture slot. Made on any thread (its mip levels prepared there), uploaded on the GL thread.
@@ -1005,13 +1030,33 @@ struct MeshChunk {
     uint16_t highest = 0;
     Vec3 center;
     float radius = 0.0f;
+    // Its triangles all face within an angle of `facing` (the angle's cosine and sine), for FacesAway; no such cone
+    // when the cosine is 0.
+    Vec3 facing;
+    float facingCosine = 0.0f;
+    float facingSine = 1.0f;
+    bool ground = false;    // terrain with no rock on it (CreateTerrainMesh)
+};
+
+// What FindChunks reads of every chunk, apart from the rest: a chunk's whole record for each took most of its time in
+// cache misses.
+struct ChunkBounds {
+    Vec3 center;
+    float radius;
+    // For the horizon (IslandHides), in a mesh placed where it was made: how far its vertices are from the centre along
+    // the ground, its lowest and its highest; the terrain's vertices also reach their next level's height.
+    float across;
+    float bottom;
+    float top;
 };
 
 // A mesh slot. Prepared on any thread (chunks, triangle order, tangents), uploaded on the GL thread.
 struct GpuMesh {
     GLuint buffer = 0;
     bool ready = false;
-    std::vector<MeshChunk> chunks;
+    std::vector<MeshChunk> chunks;     // each part's follow the part's before
+    std::vector<ChunkBounds> bounds;   // one for each chunk
+    std::vector<int> partFirst;        // each part's first chunk, and the end
     std::vector<uint16_t> indices;     // every chunk's, one after the other
     Vec3 center;
     float radius = 0.0f;
@@ -1163,6 +1208,8 @@ Vec3 flashPosition;
 float flashRadius = 1.0f;
 Vec3 flashColor;
 std::vector<Command> commands;
+// The order the commands are played in (SortOpaqueRuns): they are big, so their numbers are sorted.
+std::vector<uint16_t> playOrder;
 std::vector<OverlayBatch> overlay;
 std::vector<Vertex> dynamicVertices;
 std::vector<uint16_t> dynamicIndices; // DrawDynamicMesh's, already offset to the vertices' place in the buffer
@@ -1181,6 +1228,38 @@ bool gpuProfile = false;
 GLuint profileQuery = 0;
 // The sea's reflection is being drawn: parts are culled against the view mirrored in the sea (PartVisible).
 bool mirrored = false;
+// What the island hides from the camera this frame; not used in the reflection, nor when it is switched off
+// (SetOcclusion). It is ready once SetTerrainOccluder, on the loading thread, has filled it.
+Horizon horizon;
+std::atomic<bool> horizonReady = false;
+bool occlusion = true;
+int trial = 0;
+bool bloomMade = false; // CreateBloom succeeded
+bool bloom = false;     // and the settings want it
+
+// XODK's frame statistics, in a trace build (make trace): frame, CPU and GPU time (by pass: GL_TIMESTAMP queries, read
+// frames later, so nothing waits), draws, push buffer waits and free memory, logged every STATISTICS_REPORT_SECONDS.
+// Null in a release build, or if it could not be made.
+xodk::graphics::gl::FrameStatistics* frameStatistics = nullptr;
+
+// The start's transition from the previous title's last frame (null when there was none, or once it has played) and
+// how far it has gone (0 to 1), stepped by the time between frames.
+xodk::graphics::gl::Transition* startTransition = nullptr;
+float startTransitionProgress = 0.0f;
+uint64_t startTransitionLast = 0;
+
+// A pass of the frame statistics (a string literal) starts, or the open one ends; nothing without the statistics.
+void BeginPass(const char* name)
+{
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginPass(frameStatistics, name);
+}
+
+void EndPass()
+{
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::EndPass(frameStatistics);
+}
 
 // Slow-frame log and load times.
 uint64_t lastFrameEnd = 0;
@@ -1603,6 +1682,76 @@ void SetTerrainStages()
     SetFinalCombiner();
 }
 
+// The terrain's light where the island map's rock alpha is 0 all over: SetTerrainStages' arithmetic without the rock's
+// two projections (textures 0 and 3), so the colours are the same.
+//   0: spare0 = N.L, spare1 = the ground's bump . L
+//   1: texture1 = N.N; spare1.a = the bump, doubled
+//   2: spare0 = N.L + bump x relief
+//   3: spare0 = max(spare0, 0) x sun + occlusion x ambient
+//   4: spare0 = spare0 x the ground's luminance x 2
+//   5: spare0 = spare0 x primary x 4
+void SetTerrainGroundStages()
+{
+    const GLenum ZERO = GL_ZERO;
+    const GLenum A = GL_VARIABLE_A_NV;
+    const GLenum B = GL_VARIABLE_B_NV;
+    const GLenum C = GL_VARIABLE_C_NV;
+    const GLenum D = GL_VARIABLE_D_NV;
+    glEnable(GL_PER_STAGE_CONSTANTS_NV);
+    In(GL_COMBINER0_NV, GL_RGB, A, GL_TEXTURE1_ARB, GL_EXPAND_NORMAL_NV, GL_RGB);
+    In(GL_COMBINER0_NV, GL_RGB, B, GL_CONSTANT_COLOR0_NV, GL_EXPAND_NORMAL_NV, GL_RGB);
+    In(GL_COMBINER0_NV, GL_RGB, C, GL_TEXTURE2_ARB, GL_EXPAND_NORMAL_NV, GL_RGB);
+    In(GL_COMBINER0_NV, GL_RGB, D, GL_CONSTANT_COLOR1_NV, GL_EXPAND_NORMAL_NV, GL_RGB);
+    Out(GL_COMBINER0_NV, GL_RGB, GL_SPARE0_NV, GL_SPARE1_NV, GL_DISCARD_NV, GL_NONE, true, true);
+    Out(GL_COMBINER0_NV, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE);
+
+    In(GL_COMBINER1_NV, GL_RGB, A, GL_TEXTURE1_ARB, GL_EXPAND_NORMAL_NV, GL_RGB);
+    In(GL_COMBINER1_NV, GL_RGB, B, GL_TEXTURE1_ARB, GL_EXPAND_NORMAL_NV, GL_RGB);
+    Out(GL_COMBINER1_NV, GL_RGB, GL_TEXTURE1_ARB, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE, true);
+    In(GL_COMBINER1_NV, GL_ALPHA, A, GL_SPARE1_NV, GL_SIGNED_IDENTITY_NV, GL_BLUE);
+    In(GL_COMBINER1_NV, GL_ALPHA, B, ZERO, GL_UNSIGNED_INVERT_NV, GL_ALPHA);
+    Out(GL_COMBINER1_NV, GL_ALPHA, GL_SPARE1_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_SCALE_BY_TWO_NV);
+
+    In(GL_COMBINER2_NV, GL_RGB, A, GL_SPARE0_NV, GL_SIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER2_NV, GL_RGB, B, ZERO, GL_UNSIGNED_INVERT_NV, GL_RGB);
+    In(GL_COMBINER2_NV, GL_RGB, C, GL_SPARE1_NV, GL_SIGNED_IDENTITY_NV, GL_ALPHA);
+    In(GL_COMBINER2_NV, GL_RGB, D, GL_CONSTANT_COLOR0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    Out(GL_COMBINER2_NV, GL_RGB, GL_DISCARD_NV, GL_DISCARD_NV, GL_SPARE0_NV, GL_NONE);
+    Out(GL_COMBINER2_NV, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE);
+
+    In(GL_COMBINER3_NV, GL_RGB, A, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER3_NV, GL_RGB, B, GL_CONSTANT_COLOR0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER3_NV, GL_RGB, C, GL_TEXTURE1_ARB, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER3_NV, GL_RGB, D, GL_CONSTANT_COLOR1_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    Out(GL_COMBINER3_NV, GL_RGB, GL_DISCARD_NV, GL_DISCARD_NV, GL_SPARE0_NV, GL_NONE);
+    Out(GL_COMBINER3_NV, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE);
+
+    In(GL_COMBINER4_NV, GL_RGB, A, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER4_NV, GL_RGB, B, GL_TEXTURE2_ARB, GL_UNSIGNED_IDENTITY_NV, GL_ALPHA);
+    Out(GL_COMBINER4_NV, GL_RGB, GL_SPARE0_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_SCALE_BY_TWO_NV);
+    Out(GL_COMBINER4_NV, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE);
+
+    In(GL_COMBINER5_NV, GL_RGB, A, GL_SPARE0_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    In(GL_COMBINER5_NV, GL_RGB, B, GL_PRIMARY_COLOR_NV, GL_UNSIGNED_IDENTITY_NV, GL_RGB);
+    Out(GL_COMBINER5_NV, GL_RGB, GL_SPARE0_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_SCALE_BY_FOUR_NV);
+    Out(GL_COMBINER5_NV, GL_ALPHA, GL_DISCARD_NV, GL_DISCARD_NV, GL_DISCARD_NV, GL_NONE);
+
+    SetFinalCombiner();
+}
+
+// Texture units 0 and 3, the rock's, on or off (between the terrain's two setups).
+void SetRockUnits(bool on)
+{
+    for (int unit = 0; unit < 4; unit += 3) {
+        glActiveTextureARB(GL_TEXTURE0_ARB + unit);
+        if (on)
+            glEnable(GL_TEXTURE_2D);
+        else
+            glDisable(GL_TEXTURE_2D);
+    }
+    glActiveTextureARB(GL_TEXTURE0_ARB);
+}
+
 // The texture shader stages: on for the sea (2D, 2D, projective 2D, pass-through), off for everything else.
 void SetTextureShader(bool sea)
 {
@@ -1626,6 +1775,22 @@ void SetCombiner(Combiner combiner)
     Combiner before = state.combiner;
     state.combiner = combiner;
     frameStats.stateChanges++;
+    // The terrain's two setups share their textures and constants.
+    if (before == Combiner::TERRAIN && combiner == Combiner::TERRAIN_GROUND) {
+        SetTerrainGroundStages();
+        glCombinerParameteriNV(GL_NUM_GENERAL_COMBINERS_NV, 6);
+        SetRockUnits(false);
+        return;
+    }
+    if (before == Combiner::TERRAIN_GROUND) {
+        SetRockUnits(true);
+        if (combiner == Combiner::TERRAIN) {
+            SetTerrainStages();
+            glCombinerParameteriNV(GL_NUM_GENERAL_COMBINERS_NV, 8);
+            return;
+        }
+        before = Combiner::TERRAIN;
+    }
     terrainSetUp = false;
     if (before == Combiner::NONE)
         glEnable(GL_REGISTER_COMBINERS_NV);
@@ -2283,7 +2448,7 @@ void CreateBuiltInTextures()
             waves.pixels[y * WAVE_TEXTURE_SIZE + x] = PackARGB(n.x * 0.5f + 0.5f, n.y * 0.5f + 0.5f, n.z * 0.5f + 0.5f);
         }
     }
-    waveTexture = PrepareTexture(waves, true, true, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR);
+    waveTexture = PrepareTexture(waves, true, true, GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR);
 
     ImageData sky;
     sky.width = 4;
@@ -2506,9 +2671,8 @@ DistanceRange VisibleRange(const Material& material)
 }
 
 // A bounding sphere (local centre, world radius) is in the view and not entirely outside the visible range.
-bool PartVisible(const Mat4& model, const Vec3& center, float radius, const DistanceRange& range)
+bool SphereInRange(Vec3 world, float radius, const DistanceRange& range)
 {
-    Vec3 world = TransformPoint(model, center);
     // In the sea's reflection a part is seen mirrored in the sea (y = 0), and not at all when it is under the sea.
     if (mirrored) {
         if (world.y + radius < 0.0f)
@@ -2519,6 +2683,54 @@ bool PartVisible(const Mat4& model, const Vec3& center, float radius, const Dist
     if (distance - radius > range.farthest || distance + radius < range.nearest)
         return false;
     return SphereVisible(world, radius);
+}
+
+// The same for a sphere in a model's space.
+bool PartVisible(const Mat4& model, const Vec3& center, float radius, const DistanceRange& range)
+{
+    return SphereInRange(TransformPoint(model, center), radius, range);
+}
+
+// Takes a point of the world to a model matrix's own space; false when the matrix flattens or mirrors.
+bool ToModelSpace(const Mat4& model, Vec3& point)
+{
+    Vec3 x(model.m[0][0], model.m[0][1], model.m[0][2]);
+    Vec3 y(model.m[1][0], model.m[1][1], model.m[1][2]);
+    Vec3 z(model.m[2][0], model.m[2][1], model.m[2][2]);
+    Vec3 yz = Cross(y, z);
+    float volume = Dot(x, yz);
+    if (volume < 1e-6f)
+        return false;
+    Vec3 from = point - Vec3(model.m[3][0], model.m[3][1], model.m[3][2]);
+    float inverse = 1.0f / volume;
+    point = Vec3(Dot(from, yz), Dot(from, Cross(z, x)), Dot(from, Cross(x, y))) * inverse;
+    return true;
+}
+
+// Every triangle of a chunk faces away from the eye (in the mesh's space).
+bool FacesAway(const MeshChunk& chunk, const Vec3& eye)
+{
+    if (chunk.facingCosine <= 0.0f)
+        return false;
+    Vec3 to = chunk.center - eye;
+    float along = Dot(to, chunk.facing);
+    float acrossSq = std::max(LengthSq(to) - along * along, 0.0f);
+    // The least any of its normals points along the way to it, less what its size may turn that by.
+    return along * chunk.facingCosine - sqrtf(acrossSq) * chunk.facingSine > chunk.radius * 1.01f;
+}
+
+// A chunk of a draw is wholly behind the island. `placed`: the mesh is drawn where it was made (no model matrix).
+bool IslandHides(const ChunkBounds& chunk, bool placed, const Vec3& world, float radius)
+{
+    if (placed) {
+        if (mirrored)
+            return horizon.HidesReflection(chunk.center.x, chunk.center.z, chunk.across, chunk.bottom, chunk.top,
+                                           REFLECTION_SWAY);
+        return horizon.Hides(chunk.center.x, chunk.center.z, chunk.across, chunk.top);
+    }
+    if (mirrored)
+        return horizon.HidesReflection(world.x, world.z, radius, world.y - radius, world.y + radius, REFLECTION_SWAY);
+    return horizon.Hides(world.x, world.z, radius, world.y + radius);
 }
 
 float LargestScale(const Mat4& model)
@@ -2554,7 +2766,21 @@ void RecordQuads(TextureId texture, Blend blend, int first, int count, float dep
 // The visible chunks of the draw being played (PlayMesh).
 std::vector<int> visibleChunks;
 
-void PlayMesh(const Command& c, const DepthRange& range)
+// Which of a terrain mesh's chunks a DrawChunks call draws.
+enum class ChunkKind {
+    ALL,
+    ROCKY,  // with rock on them somewhere
+    GROUND, // without
+};
+
+// A run of chunks goes on through ones that would not show (~index in visibleChunks) of up to this many indices: they
+// cost the GPU less than another draw costs the CPU.
+constexpr int BRIDGE_INDICES = 300;
+
+// Finds the chunks of a draw to be drawn (visibleChunks): those of the parts asked for, less those outside the depth
+// range, outside the view or the visible distances (a part's only chunk was tested with the draw), facing away or
+// behind the island.
+void FindChunks(const Command& c, const DepthRange& range)
 {
     const GpuMesh& mesh = meshes[c.mesh];
     DistanceRange visible = VisibleRange(c.material);
@@ -2562,25 +2788,52 @@ void PlayMesh(const Command& c, const DepthRange& range)
     // lower half, far clouds), so it is culled against the view only.
     if (c.kind == CommandKind::SEA)
         visible.farthest = 1e30f;
-    SetVertexArrays(mesh.buffer, mesh.tangents);
-    // The chunks drawn: those of the parts asked for, less those outside the depth range, or outside the view or
-    // the visible distances (a part's only chunk was tested with the draw).
     visibleChunks.clear();
-    for (int i = 0; i < static_cast<int>(mesh.chunks.size()); i++) {
-        const MeshChunk& chunk = mesh.chunks[i];
-        if (((c.parts >> chunk.part) & 1u) == 0)
+    // (A planar shadow lies flattened on the ground: its spheres say nothing about it.)
+    bool hideable = !c.background && c.material.blend != Blend::SHADOW;
+    // (Most that is moved is moved along x: the whole matrix is seldom compared.)
+    static const Mat4 identity = MatIdentity();
+    bool placed = c.model.m[3][0] == 0.0f && memcmp(&c.model, &identity, sizeof(Mat4)) == 0;
+    // The eye in the mesh's space (its mirror image for the reflection), where a chunk's facing is known. The
+    // terrain's faces turn as they blend between their levels.
+    Vec3 eye = camera.position;
+    if (mirrored)
+        eye.y = -eye.y;
+    bool turnable = occlusion && c.material.cullBackFaces && c.kind == CommandKind::MESH && ToModelSpace(c.model, eye);
+    bool several = mesh.chunks.size() > 1;
+    int parts = static_cast<int>(mesh.partFirst.size()) - 1;
+    for (int part = 0; part < parts; part++) {
+        if (((c.parts >> part) & 1u) == 0)
             continue;
-        if (mesh.chunks.size() > 1) {
-            Vec3 world = TransformPoint(c.model, chunk.center);
-            float radius = chunk.radius * c.scale;
-            float depth = ViewDepth(world);
-            bool outside = depth + radius < range.nearZ || depth - radius > range.farZ ||
-                           ((!chunk.alone || mirrored) && !PartVisible(c.model, chunk.center, radius, visible));
-            if (outside)
-                continue;
+        int first = mesh.partFirst[part];
+        int end = mesh.partFirst[part + 1];
+        bool alone = end - first == 1 && !mirrored;
+        for (int i = first; i < end; i++) {
+            const ChunkBounds& bounds = mesh.bounds[i];
+            Vec3 world = placed ? bounds.center : TransformPoint(c.model, bounds.center);
+            float radius = bounds.radius * c.scale;
+            if (several) {
+                float depth = ViewDepth(world);
+                if (depth + radius < range.nearZ || depth - radius > range.farZ) {
+                    visibleChunks.push_back(~i);
+                    continue;
+                }
+                if (!alone && !SphereInRange(world, radius, visible))
+                    continue;
+            }
+            const MeshChunk& chunk = mesh.chunks[i];
+            bool hidden = (turnable && FacesAway(chunk, eye)) ||
+                          (hideable && IslandHides(bounds, placed, world, radius));
+            visibleChunks.push_back(hidden ? ~i : i);
         }
-        visibleChunks.push_back(i);
     }
+}
+
+// Draws the chunks found, of the kind asked for.
+void DrawChunks(const Command& c, ChunkKind kind)
+{
+    const GpuMesh& mesh = meshes[c.mesh];
+    SetVertexArrays(mesh.buffer, mesh.tangents);
     // Runs of chunks whose indices follow each other go as one draw each.
     int runFirst = 0;
     int runCount = 0;
@@ -2599,10 +2852,34 @@ void PlayMesh(const Command& c, const DepthRange& range)
         runTransforms = 0;
         drew = true;
     };
-    for (int index : visibleChunks) {
+    // The chunks that do not show since the run's last one.
+    int gapChunks = 0;
+    int gapCount = 0;
+    for (int entry : visibleChunks) {
+        int index = entry < 0 ? ~entry : entry;
         const MeshChunk& chunk = mesh.chunks[index];
-        if (index != runLast + 1)
+        if (entry < 0) {
+            if (runCount > 0 && index == runLast + gapChunks + 1 && gapCount + chunk.count <= BRIDGE_INDICES) {
+                gapChunks++;
+                gapCount += chunk.count;
+            }
+            continue;
+        }
+        if (kind != ChunkKind::ALL && chunk.ground != (kind == ChunkKind::GROUND))
+            continue;
+        if (index != runLast + gapChunks + 1) {
             drawRun();
+        } else {
+            for (int i = runLast + 1; i < index && runCount > 0; i++) {
+                const MeshChunk& between = mesh.chunks[i];
+                runCount += between.count;
+                runTransforms += between.transforms;
+                runLowest = std::min(runLowest, static_cast<int>(between.lowest));
+                runHighest = std::max(runHighest, static_cast<int>(between.highest));
+            }
+        }
+        gapChunks = 0;
+        gapCount = 0;
         runLast = index;
         if (runCount == 0) {
             runFirst = chunk.first;
@@ -2617,6 +2894,12 @@ void PlayMesh(const Command& c, const DepthRange& range)
     drawRun();
     if (drew)
         frameStats.drawCalls++;
+}
+
+void PlayMesh(const Command& c, const DepthRange& range)
+{
+    FindChunks(c, range);
+    DrawChunks(c, ChunkKind::ALL);
 }
 
 // What the sky's cube map depends on: the directions and colours SkyColor reads (the game's environment, without
@@ -2769,6 +3052,10 @@ void SetTerrainTexturesAndLight(const TerrainMaterial& t, float cosine, float si
                                      std::min(ambient.z * 0.5f, 1.0f), 1.0f};
     glCombinerStageParameterfvNV(GL_COMBINER5_NV, GL_CONSTANT_COLOR0_NV, sunValue);
     glCombinerStageParameterfvNV(GL_COMBINER5_NV, GL_CONSTANT_COLOR1_NV, ambientValue);
+    // And where SetTerrainGroundStages reads them (stages whose constants SetTerrainStages does not use).
+    glCombinerStageParameterfvNV(GL_COMBINER2_NV, GL_CONSTANT_COLOR0_NV, reliefValue);
+    glCombinerStageParameterfvNV(GL_COMBINER3_NV, GL_CONSTANT_COLOR0_NV, sunValue);
+    glCombinerStageParameterfvNV(GL_COMBINER3_NV, GL_CONSTANT_COLOR1_NV, ambientValue);
 }
 
 // The terrain: its own program, the eight-stage setup and four textures (SetTerrainStages). The light is the
@@ -2800,7 +3087,26 @@ void PlayTerrain(const Command& c, const DepthRange& range)
     SetEnv(ENV_DRAW + 12, cosine * groundScale, 0.0f, sine * groundScale, ROCK_BED_DIP * rockHeightScale);
     float wetSlope = -1.0f / (WET_DRY - WET_FULL);
     SetEnv(ENV_DRAW + 13, wetSlope, 1.0f - WET_FULL * wetSlope, Clamp(t.wetness, 0.0f, 1.0f), WET_POWER);
-    PlayMesh(c, range);
+    FindChunks(c, range);
+    if (mirrored || !occlusion) {
+        DrawChunks(c, ChunkKind::ALL);
+        return;
+    }
+    bool ground = false;
+    bool rocky = false;
+    for (int index : visibleChunks) {
+        if (index < 0)
+            continue;
+        bool plain = meshes[c.mesh].chunks[index].ground;
+        ground = ground || plain;
+        rocky = rocky || !plain;
+    }
+    if (rocky)
+        DrawChunks(c, ChunkKind::ROCKY);
+    if (!ground)
+        return;
+    SetCombiner(Combiner::TERRAIN_GROUND);
+    DrawChunks(c, ChunkKind::GROUND);
 }
 
 // Per-pixel lit draws: their own program, the eight-stage setup and four textures (SetBumpStages).
@@ -2969,12 +3275,14 @@ void PlayCommand(const Command& c, const DepthRange& range)
         auto range = std::minmax_element(indices, indices + c.count);
         glDrawRangeElements(GL_TRIANGLES, *range.first, *range.second, static_cast<GLsizei>(c.count),
                             GL_UNSIGNED_SHORT, indices);
-        CountDraw(c.count / 3, c.count, CountVertexTransforms(indices, c.count, POST_TRANSFORM_CACHE));
+        // (Not worth counting its cache's misses each frame: about one vertex a triangle.)
+        CountDraw(c.count / 3, c.count, c.count / 3);
     } else if (c.kind == CommandKind::SKY) {
         glDrawRangeElements(GL_TRIANGLES, c.first, c.first + SKY_VERTICES - 1, static_cast<GLsizei>(skyIndices.size()),
                             GL_UNSIGNED_SHORT, skyIndices.data());
         int indices = static_cast<int>(skyIndices.size());
-        CountDraw(indices / 3, indices, CountVertexTransforms(skyIndices.data(), indices, POST_TRANSFORM_CACHE));
+        static const int transforms = CountVertexTransforms(skyIndices.data(), indices, POST_TRANSFORM_CACHE);
+        CountDraw(indices / 3, indices, transforms);
     } else {
         glDrawArrays(GL_QUADS, c.first, c.count);
         CountDraw(c.count / 2, 0, c.count);
@@ -3112,7 +3420,8 @@ void PlayReflection()
     SetEnvMatrix(ENV_VIEW_PROJ, viewProj);
     DepthRange all = {0.0f, 1e30f};
     bool detail = reflectionQuality == platform::Quality::HIGH;
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (c.kind == CommandKind::SEA || c.material.reflect == REFLECT_NEVER)
             continue;
         if (c.material.reflect == REFLECT_DETAIL && !detail)
@@ -3175,19 +3484,24 @@ bool Opaque(const Command& c)
 // depth and blend nothing: their order does not change the picture.
 void SortOpaqueRuns()
 {
-    size_t first = 0;
-    while (first < commands.size()) {
-        if (!Opaque(commands[first])) {
-            first++;
+    static std::vector<uint64_t> keys;
+    int count = static_cast<int>(commands.size());
+    playOrder.resize(commands.size());
+    keys.resize(commands.size());
+    int first = 0;
+    for (int i = 0; i <= count; i++) {
+        bool opaque = i < count && Opaque(commands[i]);
+        if (i < count)
+            playOrder[i] = static_cast<uint16_t>(i);
+        if (opaque) {
+            keys[i] = StateKey(commands[i]);
             continue;
         }
-        size_t last = first;
-        while (last < commands.size() && Opaque(commands[last]))
-            last++;
-        std::stable_sort(commands.begin() + first, commands.begin() + last, [](const Command& a, const Command& b) {
-            return StateKey(a) < StateKey(b);
+        // (Equal keys keep the order they were recorded in.)
+        std::sort(playOrder.begin() + first, playOrder.begin() + i, [](uint16_t a, uint16_t b) {
+            return keys[a] < keys[b] || (keys[a] == keys[b] && a < b);
         });
-        first = last;
+        first = i + 1;
     }
 }
 
@@ -3199,8 +3513,17 @@ void PlayScene()
     bool hasSea = false;
     for (const Command& c : commands)
         hasSea = hasSea || c.kind == CommandKind::SEA;
-    if (hasSea)
+    // The ground is drawn as far as its fog lets it be seen; nothing beyond that hides anything.
+    if (occlusion && horizonReady.load(std::memory_order_acquire))
+        horizon.Begin(camera.position, std::min(VisibleRange(Material()).farthest, camera.farZ) * 0.95f);
+    else
+        horizon.End();
+    // (No reflection while the start's transition draws into its target: the loading reel has no sea, and the
+    // reflection pass ends by binding the window.)
+    if (hasSea && startTransition == nullptr) {
+        BeginPass("reflection");
         PlayReflection();
+    }
     // The two depth ranges share the depth buffer, the near one in its front part: the near range's opaque draws go
     // first, so whatever of the far range they hide fails the depth test before it is shaded; then the far range
     // (its opaque draws, the sky behind them where they left the buffer clear, the rest as recorded), then the
@@ -3209,42 +3532,51 @@ void PlayScene()
     const DepthRange near = {NEAR_RANGE_START, RANGE_SPLIT};
     Mat4 farViewProj = view * Projection(far.nearZ, far.farZ);
     Mat4 nearViewProj = view * Projection(near.nearZ, near.farZ);
+    BeginPass("opaque");
     glDepthRange(0.0, NEAR_DEPTH_SHARE);
     SetEnvMatrix(ENV_VIEW_PROJ, nearViewProj);
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (Opaque(c))
             PlayMeasured(c, near, c.stage);
     }
     glDepthRange(NEAR_DEPTH_SHARE, 1.0);
     SetEnvMatrix(ENV_VIEW_PROJ, farViewProj);
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (Opaque(c))
             PlayMeasured(c, far, c.stage);
     }
     // The sky's depth just short of the far plane: clip z = w x SKY_DEPTH, behind everything drawn.
+    BeginPass("sky");
     Mat4 sky = farViewProj;
     for (int row = 0; row < 4; row++)
         sky.m[row][2] = sky.m[row][3] * SKY_DEPTH;
     SetEnvMatrix(ENV_VIEW_PROJ, sky);
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (!c.background)
             continue;
         Command behind = c;
         behind.depthTest = true;
         PlayMeasured(behind, far, c.stage);
     }
+    BeginPass("blended");
     SetEnvMatrix(ENV_VIEW_PROJ, farViewProj);
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (!Opaque(c) && !c.background)
             PlayMeasured(c, far, c.stage);
     }
     glDepthRange(0.0, NEAR_DEPTH_SHARE);
     SetEnvMatrix(ENV_VIEW_PROJ, nearViewProj);
-    for (const Command& c : commands) {
+    for (uint16_t index : playOrder) {
+        const Command& c = commands[index];
         if (!Opaque(c) && !c.background)
             PlayMeasured(c, near, c.stage);
     }
     glDepthRange(0.0, 1.0);
+    EndPass();
 }
 
 void PlayOverlay()
@@ -3407,17 +3739,23 @@ platform::VideoMode ChooseMode(platform::VideoMode wanted)
 
 bool OpenWindow(platform::VideoMode mode)
 {
-    // 16-bit colour (R5G6B5, which the GPU dithers: GL_DITHER is on by default) and a 16-bit depth buffer: half the
-    // memory traffic of 32-bit for every pixel drawn, blended or depth-tested (XODK's sdk/README.md).
+    // 16-bit colour (R5G6B5, which the GPU dithers: GL_DITHER is on by default): half the memory traffic of 32-bit
+    // for every pixel drawn or blended. Depth is 24 bits with 8 of stencil (Z24S8): the NV2A culls hidden pixels
+    // before shading them (Z-cull) only on a 24-bit depth buffer (XODK's PERFORMANCE.md section 4; with Z16 XODK
+    // turns the culling off, as Z16 culls pixels of equal depth). The scene draws its opaque parts nearest first and
+    // the sky last for it. The stencil is never drawn; it costs 1.75 MB more than Z16 at 720p.
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 5);
     SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 6);
     SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 5);
     SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     // Triple buffering.
     SDL_SetHint(SDL_HINT_VIDEO_DOUBLE_BUFFER, "0");
+    // Every draw reads a vertex buffer object, so the staging ring for client arrays is never used: 512 KB of it
+    // instead of the default 2 MB gives the GPU heap 1.5 MB back (XODK's PERFORMANCE.md section 11).
+    SDL_SetHint("XODK_GL_STAGING_BYTES", STAGING_BYTES);
 #ifdef REDBABOON_PUSH_BUFFER_KB
     // A larger push buffer, so the processor can build the next frame while the GPU draws this one.
     if (!xodk::graphics::gpu::SetPushBufferSize(static_cast<size_t>(REDBABOON_PUSH_BUFFER_KB) * 1024))
@@ -3447,7 +3785,7 @@ bool OpenWindow(platform::VideoMode mode)
     bool interlaced = SDL_GetBooleanProperty(SDL_GetDisplayProperties(SDL_GetPrimaryDisplay()),
                                              "XODK.display.interlaced", false);
     char line[160];
-    snprintf(line, sizeof(line), "render: %s, %d x %d %s, 16-bit colour, %s, overlay %d x %d, framebuffers %u KB",
+    snprintf(line, sizeof(line), "render: %s, %d x %d %s, 16-bit colour, Z24S8, %s, overlay %d x %d, framebuffers %u KB",
              MODE_NAMES[index], pixelWidth, pixelHeight, interlaced ? "interlaced" : "progressive",
              wide ? "16:9" : "4:3", overlayWidth, OVERLAY_HEIGHT,
              static_cast<unsigned>(xodk::graphics::gpu::GetFramebufferBytes() / 1024));
@@ -3492,7 +3830,8 @@ void LogSlowFrame()
 
 // --- Resources
 
-TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool compressAlpha, bool alphaWeighted)
+TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool compressAlpha, bool alphaWeighted,
+                        bool blendMips)
 {
     LoadTimer timer(loadTextureMs);
     framesSinceUpload = 0;
@@ -3512,7 +3851,8 @@ TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool co
         else if (compressAlpha)
             internalFormat = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
     }
-    TextureId id = PrepareTexture(image, mipmaps, wrap, mipmaps ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR, GL_LINEAR,
+    GLenum mipFilter = blendMips ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST;
+    TextureId id = PrepareTexture(image, mipmaps, wrap, mipmaps ? mipFilter : GL_LINEAR, GL_LINEAR,
                                   internalFormat, alphaWeighted);
     if (std::this_thread::get_id() == glThread)
         ServicePending(1e9f);
@@ -3547,12 +3887,28 @@ void DestroyTexture(TextureId texture)
     t.storedBytes = 0;
 }
 
+// A mesh with parts; groundOnly: a terrain's triangles without rock (one each, or empty), in chunks of their own.
+static MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& partStarts,
+                         const std::vector<uint8_t>& groundOnly);
+
 MeshId CreateMesh(const MeshData& mesh, bool tangents)
 {
     return CreateMesh(mesh, tangents, std::vector<int>{0});
 }
 
 MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& partStarts)
+{
+    return CreateMesh(mesh, tangents, partStarts, std::vector<uint8_t>());
+}
+
+MeshId CreateTerrainMesh(const MeshData& mesh, const std::vector<int>& partStarts,
+                         const std::vector<uint8_t>& groundOnly)
+{
+    return CreateMesh(mesh, false, partStarts, groundOnly);
+}
+
+static MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& partStarts,
+                         const std::vector<uint8_t>& groundOnly)
 {
     LoadTimer timer(loadMeshMs);
     framesSinceUpload = 0;
@@ -3579,12 +3935,44 @@ MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& p
                                     static_cast<int>(all.size());
         if (to <= from)
             continue;
-        std::vector<uint16_t> partIndices(all.begin() + from, all.begin() + to);
-        std::vector<std::vector<uint16_t>> chunks = SplitIntoChunks(mesh.vertices, partIndices);
-        for (std::vector<uint16_t>& indices : chunks) {
+        std::vector<std::vector<uint16_t>> chunks;
+        size_t rockyChunks = 0;
+        if (!groundOnly.empty()) {
+            std::vector<uint16_t> kinds[2];
+            for (int i = from; i < to; i += 3)
+                kinds[groundOnly[i / 3] != 0 ? 1 : 0].insert(kinds[groundOnly[i / 3] != 0 ? 1 : 0].end(),
+                                                             all.begin() + i, all.begin() + i + 3);
+            for (int kind = 0; kind < 2; kind++) {
+                if (!kinds[kind].empty()) {
+                    std::vector<std::vector<uint16_t>> split = SplitIntoChunks(mesh.vertices, kinds[kind]);
+                    chunks.insert(chunks.end(), split.begin(), split.end());
+                }
+                if (kind == 0)
+                    rockyChunks = chunks.size();
+            }
+        } else {
+            std::vector<uint16_t> partIndices(all.begin() + from, all.begin() + to);
+            chunks = SplitIntoChunks(mesh.vertices, partIndices);
+            rockyChunks = chunks.size();
+        }
+        for (size_t made = 0; made < chunks.size(); made++) {
+            std::vector<uint16_t>& indices = chunks[made];
             MeshChunk chunk;
+            chunk.ground = made >= rockyChunks;
+            FacingCone(mesh.vertices, indices, chunk.facing, chunk.facingCosine, chunk.facingSine);
             BoundingSphere(mesh.vertices, indices, chunk.center, chunk.radius);
             OptimizeTriangleOrder(indices, static_cast<int>(mesh.vertices.size()));
+            ChunkBounds bounds = {chunk.center, chunk.radius, 0.0f, 1e9f, -1e9f};
+            for (uint16_t index : indices) {
+                const Vertex& v = mesh.vertices[index];
+                float dx = v.px - chunk.center.x;
+                float dz = v.pz - chunk.center.z;
+                // (A terrain vertex keeps its next level's height in u.)
+                float other = groundOnly.empty() ? v.py : v.u;
+                bounds.across = std::max(bounds.across, sqrtf(dx * dx + dz * dz));
+                bounds.bottom = std::min(bounds.bottom, std::min(v.py, other));
+                bounds.top = std::max(bounds.top, std::max(v.py, other));
+            }
             auto range = std::minmax_element(indices.begin(), indices.end());
             chunk.lowest = *range.first;
             chunk.highest = *range.second;
@@ -3596,8 +3984,16 @@ MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& p
             chunk.alone = chunks.size() == 1;
             m.indices.insert(m.indices.end(), indices.begin(), indices.end());
             m.chunks.push_back(chunk);
+            m.bounds.push_back(bounds);
         }
     }
+    int partsMade = m.chunks.empty() ? 0 : m.chunks.back().part + 1;
+    m.partFirst.assign(static_cast<size_t>(partsMade) + 1, static_cast<int>(m.chunks.size()));
+    for (int i = static_cast<int>(m.chunks.size()) - 1; i >= 0; i--)
+        m.partFirst[m.chunks[i].part] = i;
+    // (A part without triangles starts where the next one does.)
+    for (int part = partsMade - 1; part >= 0; part--)
+        m.partFirst[part] = std::min(m.partFirst[part], m.partFirst[part + 1]);
     MeshId id = NO_MESH;
     WaitForUploads();
     {
@@ -3783,6 +4179,31 @@ const char* StageName(Stage stage)
 Stage PlayingStage()
 {
     return playingStage;
+}
+
+void SetTerrainOccluder(const float* heights, int resolution, float size, float halfDistance, float quarterDistance,
+                        float push)
+{
+    // (A height blends into the next level's over the last TERRAIN_MORPH_SHARE of its own level's distance.)
+    TerrainOccluder occluder;
+    occluder.heights = heights;
+    occluder.resolution = resolution;
+    occluder.size = size;
+    occluder.halfDistance = halfDistance * (1.0f - TERRAIN_MORPH_SHARE);
+    occluder.quarterDistance = quarterDistance * (1.0f - TERRAIN_MORPH_SHARE);
+    occluder.push = push;
+    horizon.SetTerrain(occluder);
+    horizonReady.store(true, std::memory_order_release);
+}
+
+void SetOcclusion(bool on)
+{
+    occlusion = on;
+}
+
+void SetTrial(int number)
+{
+    trial = number;
 }
 
 void SetGpuProfile(bool on)
@@ -4284,6 +4705,84 @@ int TextWidth(float scale, const char* text)
     return static_cast<int>((longest * GLYPH_ADVANCE - (GLYPH_ADVANCE - GLYPH_WIDTH)) * scale + 0.5f);
 }
 
+namespace {
+
+// The frame statistics' report as one line through Log (the debug output and the log file).
+void LogFrameReport()
+{
+    char line[512];
+    xodk::graphics::gl::FormatFrameReport(xodk::graphics::gl::GetLastFrameReport(frameStatistics), "render: frames",
+                                          line, sizeof(line));
+    Log(line);
+}
+
+// The start's transition at this frame: the effect from the previous title's last frame to the frame just drawn into
+// its new screen, eased in and out, stepped by the time between frames (at most 0.1 s, so a slow first frame does not
+// skip it); freed, with its 7.2 MB (at 720p) of render targets, once it has played.
+void DrawStartTransition()
+{
+    xodk::graphics::gl::EndScreen(startTransition);
+    uint64_t now = SDL_GetTicksNS();
+    if (startTransitionLast != 0) {
+        float dt = std::min(static_cast<float>(now - startTransitionLast) / 1e9f, 0.1f);
+        startTransitionProgress = std::min(startTransitionProgress + dt / START_TRANSITION_SECONDS, 1.0f);
+    }
+    startTransitionLast = now;
+    float t = startTransitionProgress;
+    float eased = t * t * (3.0f - 2.0f * t);
+    xodk::graphics::gl::DrawTransition(startTransition, START_TRANSITION_EFFECT, eased);
+    if (startTransitionProgress >= 1.0f) {
+        xodk::graphics::gl::DestroyTransition(startTransition);
+        startTransition = nullptr;
+        Log("render: start transition done");
+    }
+}
+
+} // namespace
+
+// How much of the bloom this frame gets: all with the sun ahead and in sight or a blast's flash near, none when nothing
+// glows (it would cost its time and not be seen), and none for a while when the frames come late: the frame rate goes
+// first. It follows with a lag, so it fades in and out.
+static float BloomAmount()
+{
+    // The cosines of the angles between the view and the sun where it starts and where it is whole.
+    constexpr float COS_START = 0.42f;
+    constexpr float COS_WHOLE = 0.72f;
+    constexpr float RISE = 3.0f; // a second
+    constexpr float FALL = 1.2f;
+    // Late: a mean of more than LATE_MS a frame over about LATE_SECONDS (60 a second is 16.7 ms).
+    constexpr float LATE_MS = 17.1f;
+    constexpr float LATE_SECONDS = 0.4f;
+    constexpr float REST_SECONDS = 5.0f;
+    static float meanMs = 0.0f;
+    static float rest = 0.0f;
+    static float amount = 0.0f;
+    static uint64_t last = 0;
+    const Environment& e = environment;
+    float ahead = Clamp((Dot(cameraForward, e.sunDirection) - COS_START) / (COS_WHOLE - COS_START), 0.0f, 1.0f);
+    float light = (e.sunColor.x + e.sunColor.y + e.sunColor.z) / 3.0f;
+    float wanted = ahead * Clamp(light * 2.0f - 0.6f, 0.0f, 1.0f);
+    if (wanted > 0.0f && horizon.HidesDirection(e.sunDirection))
+        wanted = 0.0f;
+    float flash = std::max(flashColor.x, std::max(flashColor.y, flashColor.z));
+    wanted = std::max(wanted, Clamp(flash * 2.0f, 0.0f, 1.0f));
+    uint64_t now = SDL_GetTicksNS();
+    float dt = std::min(static_cast<float>(now - last) / 1e9f, 0.1f);
+    last = now;
+    // (One long frame, a load or a pause, is no sign of a heavy scene.)
+    meanMs += (std::min(dt * 1000.0f, 34.0f) - meanMs) * std::min(dt / LATE_SECONDS, 1.0f);
+    rest = meanMs > LATE_MS ? REST_SECONDS : std::max(rest - dt, 0.0f);
+    if (rest > 0.0f)
+        wanted = 0.0f;
+    amount = wanted > amount ? std::min(amount + RISE * dt, wanted) : std::max(amount - FALL * dt, wanted);
+    return amount > 0.02f ? amount : 0.0f;
+}
+
+bool StartTransitionPlaying()
+{
+    return startTransition != nullptr;
+}
+
 void EndFrame()
 {
     ServicePending(FRAME_UPLOAD_MS);
@@ -4300,6 +4799,9 @@ void EndFrame()
                         dynamicVertices.data(), GL_STREAM_DRAW_ARB);
         state.arrayBuffer = 0xFFFFFFFFu;
     }
+    // While the start's transition plays, the frame is drawn into its new screen, and the effect into the window.
+    if (startTransition != nullptr)
+        xodk::graphics::gl::BeginNewScreen(startTransition);
     Vec3 clear = environment.skyHorizon;
     glClearColor(clear.x, clear.y, clear.z, 1.0f);
     glDepthMask(GL_TRUE);
@@ -4312,15 +4814,34 @@ void EndFrame()
     SetFrameConstants(camera.position);
     if (frameOpen)
         PlayScene();
+    // (Not over the start's transition: its new screen is no window, and the loading reel is a flat picture.)
+    float glow = frameOpen && sky && bloom && trial != 1 && startTransition == nullptr ? BloomAmount() : 0.0f;
+    if (glow > 0.0f) {
+        BeginPass("bloom");
+        SetCombiner(Combiner::PLAIN);
+        SetTextures(whiteTexture, NO_TEXTURE);
+        DrawBloom(glow);
+        EndPass();
+        // What it set is not in the cache.
+        state = StateCache();
+    }
+    BeginPass("overlay");
     PlayOverlay();
+    EndPass();
+    if (startTransition != nullptr)
+        DrawStartTransition();
     frameStats.submitMs = MillisecondsSince(submitStart);
     // The push buffer's wait counter is in processor cycles (733 MHz).
     constexpr float CYCLES_PER_MILLISECOND = 733000.0f;
     frameStats.pushWaitMs =
         static_cast<float>(xodk::graphics::gpu::GetPushBufferStatistics().waitCycles - pushWaitStart) / CYCLES_PER_MILLISECOND;
+    if (frameStatistics != nullptr && xodk::graphics::gl::EndFrame(frameStatistics))
+        LogFrameReport();
     uint64_t swapStart = SDL_GetTicksNS();
     SDL_GL_SwapWindow(window);
     frameStats.gpuWaitMs = MillisecondsSince(swapStart);
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginFrame(frameStatistics);
     frameStats.flipWaitMs = frameStats.gpuWaitMs;
     lastStats = frameStats;
     LogSlowFrame();
@@ -4362,6 +4883,9 @@ bool Init(const platform::Settings& settings)
         Log(line);
         return false;
     }
+    // The previous title's last frame, for the start's transition: taken before the window, which frees it.
+    xodk::graphics::video::PreviousTitleFrame previousFrame = {};
+    bool hasPreviousFrame = xodk::graphics::video::TakePreviousTitleFrame(&previousFrame);
     platform::VideoMode mode = ChooseMode(settings.video);
     if (!OpenWindow(mode) && (mode == platform::VideoMode::P480 || !OpenWindow(platform::VideoMode::P480)))
         return false;
@@ -4370,6 +4894,29 @@ bool Init(const platform::Settings& settings)
         strstr(extensions, "GL_NV_register_combiners") == nullptr) {
         Log("render: the GL lacks GL_ARB_vertex_program or GL_NV_register_combiners");
         return false;
+    }
+    if (hasPreviousFrame) {
+        startTransition = xodk::graphics::gl::CreateTransition();
+        if (startTransition != nullptr && !xodk::graphics::gl::SetPreviousTitleScreen(startTransition, previousFrame)) {
+            xodk::graphics::gl::DestroyTransition(startTransition);
+            startTransition = nullptr;
+        }
+        char line[160];
+        snprintf(line, sizeof(line), "render: previous title's frame %d x %d at %d bits: %s", previousFrame.width,
+                 previousFrame.height, previousFrame.bitsPerPixel,
+                 startTransition != nullptr ? "start transition" : "no memory for the start transition");
+        xodk::graphics::video::ReleasePreviousTitleFrame();
+        Log(line);
+        // The previous title's frame at once, so the screen holds it (rather than black) while the sound starts and the
+        // loading reel's first textures load: the transition at 0, its new screen cleared.
+        if (startTransition != nullptr) {
+            xodk::graphics::gl::BeginNewScreen(startTransition);
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            xodk::graphics::gl::EndScreen(startTransition);
+            xodk::graphics::gl::DrawTransition(startTransition, START_TRANSITION_EFFECT, 0.0f);
+            SDL_GL_SwapWindow(window);
+        }
     }
     programs[static_cast<int>(Program::LIT)] = LoadProgram("lit", LIT_PROGRAM);
     programs[static_cast<int>(Program::UNLIT)] = LoadProgram("unlit", UNLIT_PROGRAM);
@@ -4400,9 +4947,24 @@ bool Init(const platform::Settings& settings)
     BuildSkyDome();
     BuildStars();
     BuildRain();
+    bloomMade = CreateBloom(pixelWidth, pixelHeight);
+    if (!bloomMade)
+        Log("render: no bloom (its targets were not made)");
+    state = StateCache();
     ApplySettings(settings);
     commands.reserve(512);
+    playOrder.reserve(512);
     dynamicVertices.reserve(MAX_DYNAMIC_VERTICES);
+#if defined(REDBABOON_TRACE) || defined(REDBABOON_PROFILE)
+    // A trace or profile build only (make trace, make profile_build): the timer queries and the line every 5 s are
+    // for measuring.
+    xodk::graphics::gl::FrameStatisticsSettings statisticsSettings;
+    statisticsSettings.reportSeconds = STATISTICS_REPORT_SECONDS;
+    statisticsSettings.printToDebugOutput = false;  // LogFrameReport writes it, to the log file as well
+    frameStatistics = xodk::graphics::gl::CreateFrameStatistics(statisticsSettings);
+    if (frameStatistics != nullptr)
+        xodk::graphics::gl::BeginFrame(frameStatistics);
+#endif
     return whiteTexture != NO_TEXTURE && fontTexture != NO_TEXTURE && sunTexture != NO_TEXTURE &&
            glintTexture != NO_TEXTURE;
 }
@@ -4455,6 +5017,7 @@ void SetReflections(platform::Quality quality)
 void ApplySettings(const platform::Settings& settings)
 {
     SetReflections(settings.reflections);
+    bloom = settings.bloom && bloomMade;
 }
 
 platform::VideoMode CurrentVideoMode()

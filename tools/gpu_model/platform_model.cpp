@@ -1,6 +1,7 @@
 // The console around the game for the GPU model (platform/platform.h): 720p offered as on an HDTV console, the log
 // kept quiet unless asked for, settings at their defaults and never saved.
 #include "platform/platform.h"
+#include "render/bloom.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,3 +44,20 @@ void QuitToDashboard()
 }
 
 } // namespace platform
+
+// The model has no back buffer to read: no bloom.
+namespace render {
+
+bool CreateBloom(int width, int height)
+{
+    (void)width;
+    (void)height;
+    return false;
+}
+
+void DrawBloom(float amount)
+{
+    (void)amount;
+}
+
+} // namespace render

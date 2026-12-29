@@ -282,4 +282,46 @@ std::vector<std::vector<uint16_t>> SplitIntoChunks(const std::vector<Vertex>& ve
     return chunks;
 }
 
+// A triangle's normal by its winding, its length twice its area.
+static Vec3 TriangleNormal(const std::vector<Vertex>& vertices, const uint16_t* corners)
+{
+    const Vertex& a = vertices[corners[0]];
+    const Vertex& b = vertices[corners[1]];
+    const Vertex& c = vertices[corners[2]];
+    return Cross(Vec3(b.px - a.px, b.py - a.py, b.pz - a.pz), Vec3(c.px - a.px, c.py - a.py, c.pz - a.pz));
+}
+
+void FacingCone(const std::vector<Vertex>& vertices, const std::vector<uint16_t>& indices, Vec3& axis, float& cosine,
+                float& sine)
+{
+    axis = Vec3(0.0f, 0.0f, 0.0f);
+    cosine = 0.0f;
+    sine = 1.0f;
+    Vec3 sum(0.0f, 0.0f, 0.0f);
+    std::vector<Vec3> normals;
+    normals.reserve(indices.size() / 3);
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        Vec3 normal = TriangleNormal(vertices, &indices[i]);
+        float length = Length(normal);
+        // (A triangle without area is never drawn.)
+        if (length < 1e-9f)
+            continue;
+        normals.push_back(normal * (1.0f / length));
+        sum += normals.back();
+    }
+    float length = Length(sum);
+    if (normals.empty() || length < 1e-4f)
+        return;
+    axis = sum * (1.0f / length);
+    float least = 1.0f;
+    for (const Vec3& normal : normals)
+        least = std::min(least, Dot(normal, axis));
+    // A little wider for rounding.
+    least -= 0.002f;
+    if (least <= 0.0f)
+        return;
+    cosine = least;
+    sine = sqrtf(1.0f - least * least);
+}
+
 } // namespace render

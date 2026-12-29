@@ -51,6 +51,8 @@ constexpr float DEPTH_BANDS[5] = {150.0f, 300.0f, 600.0f, 1200.0f, 2400.0f};
 void SetModelling(bool on);
 // The work of the last frame that was modelled (the swap ends a frame).
 const FrameWork& LastFrame();
+// A hash of the window's depth buffer as the last modelled frame left it: equal for two ways to draw the same picture.
+uint64_t LastDepthHash();
 // Frames ended so far.
 int FramesEnded();
 // Each vertex program's name and length, as the renderer loaded them: "lit 80, unlit 63, ...".

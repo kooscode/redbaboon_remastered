@@ -14,8 +14,10 @@ static int nextTexture = 0;
 static int nextMesh = 0;
 static Camera frameCamera;
 
-TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool compressAlpha, bool alphaWeighted)
+TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool compressAlpha, bool alphaWeighted,
+                        bool blendMips)
 {
+    (void)blendMips;
     (void)compressAlpha;
     (void)alphaWeighted;
     (void)image;
@@ -40,6 +42,13 @@ MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& p
 {
     (void)partStarts;
     return CreateMesh(mesh, tangents);
+}
+
+MeshId CreateTerrainMesh(const MeshData& mesh, const std::vector<int>& partStarts,
+                         const std::vector<uint8_t>& groundOnly)
+{
+    (void)groundOnly;
+    return CreateMesh(mesh, false, partStarts);
 }
 
 void SetReflectionMesh(MeshId mesh, MeshId coarse)
@@ -267,6 +276,27 @@ Stage PlayingStage()
     return Stage::OTHER;
 }
 
+void SetTerrainOccluder(const float* heights, int resolution, float size, float halfDistance, float quarterDistance,
+                        float push)
+{
+    (void)heights;
+    (void)resolution;
+    (void)size;
+    (void)halfDistance;
+    (void)quarterDistance;
+    (void)push;
+}
+
+void SetOcclusion(bool on)
+{
+    (void)on;
+}
+
+void SetTrial(int number)
+{
+    (void)number;
+}
+
 void SetGpuProfile(bool on)
 {
     (void)on;
@@ -284,6 +314,11 @@ FrameStats LastFrameStats()
 
 void LogMemory()
 {
+}
+
+bool StartTransitionPlaying()
+{
+    return false;
 }
 
 void EndFrame()

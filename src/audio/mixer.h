@@ -177,6 +177,7 @@ constexpr float RADIO_REVERB = 0.12f;
 // compressor's make-up (COMPRESSOR_GAIN) brings back the rest, holding the peaks.
 constexpr float APU_HEADROOM = 0.25f;
 constexpr float VOICE_GAIN = 2.0f;
+constexpr float OUTPUT_GAIN_DECIBELS = 6.0f; // of the whole mix, the APU's last step
 constexpr float ECHO_WET = 30.0f;
 constexpr float ECHO_FEEDBACK = 25.0f;
 constexpr float ECHO_LEFT_MS = 380.0f;

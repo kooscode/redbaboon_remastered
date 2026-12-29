@@ -569,6 +569,8 @@ bool DeviceOpen()
         platform::Log(line);
         return false;
     }
+    // The level the mix is made for: XODK's default up to 0.1.14, 0 dB after it.
+    Check("output gain", apu::SetOutputGain(OUTPUT_GAIN_DECIBELS));
     if (!OpenStream(streams[MUSIC_STREAM], "music") || !OpenStream(streams[ENGINE_STREAM], "engine"))
         return false;
     SetUpEffects();

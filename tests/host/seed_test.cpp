@@ -74,6 +74,15 @@ int main()
     Check(Parse("difficulty=easy\ndifficulty=hard").difficulty == Difficulty::HARD, "difficulty=hard, the last wins");
     Check(Parse("difficulty=insane").difficulty == Difficulty::HARD, "unknown difficulty: HARD");
 
+    printf("autoplay.txt scenes\n");
+    AutoplaySettings scenes = Parse("scenes=20,95,300\nhold=8\n");
+    Check(scenes.sceneCount == 3 && scenes.scenes[0] == 20 && scenes.scenes[2] == 300 && scenes.hold == 8,
+          "scenes=20,95,300, hold=8");
+    Check(Parse("seed=fixed\n").sceneCount == 0, "no scenes line: the mission is flown");
+    Check(Parse("swap=6").swap == 6 && Parse("occlusion=0").occlusion == false && Parse("").occlusion,
+          "swap=6, occlusion=0");
+    Check(Parse("scenes=20,10,30").sceneCount == 1, "the list ends where it stops rising");
+
     printf("clock seeds\n");
     Check(MixSeed(1, 2) != MixSeed(1, 3) && MixSeed(1, 2) != MixSeed(2, 2), "different readings, different seeds");
     Check(MixSeed(7, 9) == MixSeed(7, 9), "same readings, same seed");

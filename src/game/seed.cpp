@@ -137,6 +137,32 @@ static void ParseDifficulty(const char* value, int length, AutoplaySettings& set
         settings.difficulty = platform::Difficulty::HARD;
 }
 
+// The scenes= value: mission seconds, comma-separated, rising. The list ends at the first that is not.
+static void ParseScenes(const char* value, int length, AutoplaySettings& settings)
+{
+    settings.sceneCount = 0;
+    int start = 0;
+    while (start < length && settings.sceneCount < AutoplaySettings::MAX_SCENES) {
+        int end = start;
+        while (end < length && value[end] != ',')
+            end++;
+        uint32_t seconds = 0;
+        int before = settings.sceneCount > 0 ? settings.scenes[settings.sceneCount - 1] : 0;
+        if (end - start > 4 || !ParseNumber(value + start, end - start, seconds) || static_cast<int>(seconds) <= before)
+            return;
+        settings.scenes[settings.sceneCount++] = static_cast<int>(seconds);
+        start = end + 1;
+    }
+}
+
+// The hold= and swap= values: 1..9999 seconds.
+static void ParseSeconds(const char* value, int length, int& setting)
+{
+    uint32_t seconds = 0;
+    if (length <= 4 && ParseNumber(value, length, seconds) && seconds > 0)
+        setting = static_cast<int>(seconds);
+}
+
 // --- Seeds
 
 uint32_t MixSeed(uint64_t a, uint64_t b)
@@ -190,6 +216,16 @@ AutoplaySettings ParseAutoplaySettings(const char* text, int length)
                 ParseView(text + valueStart, valueEnd - valueStart, settings);
             else if (Equals(text + keyStart, keyEnd - keyStart, "difficulty"))
                 ParseDifficulty(text + valueStart, valueEnd - valueStart, settings);
+            else if (Equals(text + keyStart, keyEnd - keyStart, "trial"))
+                settings.trial = valueEnd - valueStart == 1 ? text[valueStart] - '0' : 0;
+            else if (Equals(text + keyStart, keyEnd - keyStart, "occlusion"))
+                settings.occlusion = !(valueEnd - valueStart == 1 && text[valueStart] == '0');
+            else if (Equals(text + keyStart, keyEnd - keyStart, "scenes"))
+                ParseScenes(text + valueStart, valueEnd - valueStart, settings);
+            else if (Equals(text + keyStart, keyEnd - keyStart, "hold"))
+                ParseSeconds(text + valueStart, valueEnd - valueStart, settings.hold);
+            else if (Equals(text + keyStart, keyEnd - keyStart, "swap"))
+                ParseSeconds(text + valueStart, valueEnd - valueStart, settings.swap);
         }
         if (end < length && text[end] == '\0')
             break;

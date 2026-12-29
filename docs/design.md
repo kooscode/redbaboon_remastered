@@ -110,15 +110,19 @@ table's crates and the autopilot takes at least two; `tests/host/difficulty_test
 ## 5. Rendering (src/render/, XODK's OpenGL on the NV2A)
 
 Interface: `render/render.h`. Implementation: `render/render_xodk.cpp`, with `render/mesh_chunks.*` (chunking and
-vertex-cache order) and `render/font_deco.*` (the stroke-drawn deco font).
+vertex-cache order), `render/occlusion.*` (what the island hides), `render/bloom*` (the glow over the picture) and
+`render/font_deco.*` (the stroke-drawn deco font).
 
 - **Video:** 720p by default, 480p and 1080i in the options (a change restarts the game); the modes the console's AV
   pack and dashboard settings offer. **16-bit colour only**: R5G6B5 with the GPU's ordered dithering (GL_DITHER) and
-  a Z16 depth buffer: half the memory traffic of 32-bit for every pixel, the cheapest speed-up on the NV2A
-  (XODK's sdk/README.md). Textures avoid smooth low-contrast gradients and carry a little noise for the dither.
+  a Z24S8 depth buffer (XODK pairs 16-bit colour with it): 16-bit colour halves the memory traffic of 32-bit for every
+  pixel, the cheapest speed-up on the NV2A, and 24-bit depth keeps the GPU's Z-cull, which XODK turns off for Z16
+  (XODK's PERFORMANCE.md §4), so the hidden pixels behind the opaque draws, nearest first, are never shaded. The
+  stencil is unused; Z24S8 costs 1.75 MB more than Z16 at 720p, and the GL's staging ring for client arrays is cut
+  to 512 KB (XODK_GL_STAGING_BYTES; every draw reads a buffer object), which gives back 1.5 MB. Textures avoid smooth low-contrast gradients and carry a little noise for the dither.
   xemu does not dither, so its screenshots band where a console does not.
 - **Recorded frame:** DrawMesh and the rest record commands; EndFrame plays them: the sea's reflection (if any),
-  then the 3D scene in two depth ranges, each with its own projection and half of the Z16 depth buffer (1-140 m in
+  then the 3D scene in two depth ranges, each with its own projection and half of the depth buffer (1-140 m in
   the front half, 138 m to the far plane in the back half, so the cockpit and the shoreline 3 km away are both free
   of z-fighting), then the 2D overlay. The near range's opaque draws go first, so the far range's pixels they hide
   fail the depth test before they are shaded; then the far range's opaque draws, the sky (dome, stars, sun, moon)
@@ -154,6 +158,20 @@ vertex-cache order) and `render/font_deco.*` (the stroke-drawn deco font).
   - Fill: the billboards of a frame (smoke, fire, flashes, halos) cover at most 1.25 screens at 720p; past that the
     biggest on screen are shrunk (a blast right at the camera reached nine screens, 15 ms); the damage vignette is a
     frame of four quads, not a full-screen one; the sky dome draws only where the scene left the screen empty.
+  - What the island hides is not sent (`render/occlusion.*`, class `Horizon`): from the terrain's height field, a
+    horizon around the camera in sectors, each with the steepest slope up to each distance. A chunk, prop group,
+    plane or terrain tile wholly behind it is skipped, in the view and in the sea's reflection (the eye mirrored, with
+    room for the waves' wobble). Every height it uses is the lowest the ground can have there at any level of detail,
+    so nothing of which a pixel would show is skipped; tests/host/occlusion_test.cpp marches rays against it. Sectors
+    are kept while the eye stays within a few metres, and 64 of them are looked at again each frame. Chunks that face
+    away as a whole are skipped too (`FacingCone`). A run of visible chunks goes on through up to 300 indices of
+    hidden ones, since a draw costs the CPU more than those cost the GPU.
+  - Terrain chunks with no rock anywhere on them take a shorter way through the combiners (TERRAIN_GROUND: 6 stages
+    and 2 textures instead of 8 and 4), to the same colours.
+  - The terrain's four maps and the sea's wave maps are filtered bilinearly, from the nearest mip level
+    (CreateTexture's `blendMips` false): on the console the terrain cost 19.5 ms with trilinear filtering in the
+    canyon and 17.0 ms without. It is the one saving here that changes pixels; leaving the last argument out in
+    game/assets.cpp turns it back.
   - The sky dome's indices are in post-transform cache order.
   - The sea is culled against the view only: past its full fog it is still what covers the lower half of the sky
     and the clouds beyond it.
@@ -166,7 +184,15 @@ vertex-cache order) and `render/font_deco.*` (the stroke-drawn deco font).
   after the line with the frame rate, the slowest frame, the GPU wait, the submit time and its push buffer wait.
   `gpuprofile=1` in autoplay.txt makes the GPU finish each draw before the next and adds each stage's GPU ms and
   pixels (slow: for measuring, not for the frame rate). `make gpu_model` (§9) estimates the same per stage on the
-  host.
+  host. In a trace build (`make trace`, §9), autoplay or not, XODK's frame statistics (`gl::CreateFrameStatistics`) log one line every 5 s,
+  `render: frames: ...`: frames per second, frame and CPU ms, the GPU's ms in all and by pass (`reflection`, `opaque`,
+  `sky`, `blended`, `overlay`, from GL_TIMESTAMP queries read frames later, so nothing waits; xemu has no timer and
+  shows `gpu -`), draws, push buffer waits and free memory.
+- **The start:** the dashboard's last frame (or the game's own, after a restart) stays on the screen from the moment
+  the game starts and opens onto the loading reel in an iris over 1.2 s (XODK's `gl::DrawTransition`, from
+  `video::TakePreviousTitleFrame`), like a 1930s serial opening a scene. Its two render targets take 7.2 MB at 720p
+  and are freed when it ends; the content starts loading only then (main.cpp), as the loaded game leaves too little
+  room beside them.
 - **Loading:** CreateTexture/CreateMesh work from any thread: they prepare the data (mip chains, chunks, tangents)
   on the caller and queue it; the GL thread uploads 10 ms a frame on the loading screen, 2 ms in play. The loading
   thread waits while more than 6 MB is queued. Opaque textures of 128 x 128 and up are compressed to DXT1 on upload,
@@ -192,13 +218,20 @@ NV_texture_shader for the sea):
 | Rain | RAIN: each drop's fixed point moved by the frame's phase, wrapped into a 44 x 32 x 44 m box around the camera (FRC), stretched along the drops' velocity seen from the moving camera, widened across the view, faded at the box's edge; drops past the rain's amount get no alpha | 0 white | 1 |
 | 2D overlay | SCREEN | 0 font/HUD | 1 |
 
+- **Bloom and vignette** (render/bloom_xodk.cpp, the options' bloom setting): what is brighter than 0.74 of the scene
+  goes from the back buffer straight into a texture an eighth of its size, is blurred twice and added, in one blended
+  pass that also darkens the corners by up to 20 %; the HUD is drawn after it. It costs 1.7-1.9 ms, so it runs only
+  with the sun ahead and in sight or a blast's flash near, and fades out for 5 s when frames come later than 17.1 ms
+  on average (`BloomAmount`): the frame rate goes first. It needs XODK 0.1.16 or later (the back buffer as a texture);
+  with an older one the game builds and runs without it.
 - **Sea reflection:** the recorded frame is played once more into a 256 x 128 texture, mirrored about the sea with
   an oblique near plane on the water and flipped winding, with coarse meshes (the terrain a level coarser than drawn
   and without skirts, with the REFLECTED TERRAIN program; SetReflectionMesh: the planes' silhouettes, the rings'
   coarse copy) and, at LOW, without the island's landmarks and the small parts (propellers, canopies, the scarf,
   rockets) (Material.reflect); the rest of the props are never reflected.
 - **Sky:** a dome with the zenith-to-horizon gradient and sun glow (golden hour, sun 20 degrees high in the
-  south-west), cumulus clusters lit per puff from the sun, horizon banks at 5.6 km, high cirrus, light shafts whose
+  south-west), cumulus clusters lit per puff from the sun, horizon banks at 5.6 km (upright on the sea's far edge
+  however the camera banks, their feet fading into the haze, bluer and fainter at night), high cirrus, light shafts whose
   strength follows how much of the sun the island, the zeppelin or cloud hides, a restrained lens flare, and the
   whiteout and wisps of flying through cloud (game/sky.cpp).
 - **Time of day** (game/daylight.cpp, game/weather.cpp): one parameter, 0 (late afternoon) .. 0.22 (golden hour,
@@ -244,7 +277,7 @@ NV_texture_shader for the sea):
   Each is a tiny, mostly clear lens: the drop texture (`content::MakeLensDropTexture`: the bead and the teardrop, the
   scene showing through the whole drop, a darker lower edge and a faint lighter upper edge, no tint) times the frame
   seen through it upside down and shrunk, for which the sea's mirrored, blurred render of the same frame stands in
-  (XODK cannot hand the back buffer to a texture without a read back through the processor), and one small glint
+  (the drops are about ten pixels wide, so a copy of the real frame would not show), and one small glint
   on its upper side toward the sun or moon; a flash lights them up. Two draws. `LENS_DROPS` in weather.cpp turns
   them off; `make preview` draws a drop's life in `lens_drop_sequence.png`.
 - **Lights** (game/lights.cpp): at dusk and night a halo on every light: the ruins' torches, the lighthouse lamp
@@ -571,8 +604,23 @@ Interface: `content/content.h`. All meshes and textures are generated by code at
   | `view=sunset`, `view=moon`, `view=zeppelin` | a still camera toward the setting sun or the rising moon, or one beside the zeppelin once she is out; no HUD |
   | `difficulty=easy`, `medium` or `hard` | that difficulty (§2); without it autoplay and the attract demo fly HARD |
   | `terrainviews=1` | twelve still views of the ground and the water in turn, 6 s each (game/terrain_views.cpp: jungle, canyon wall close and with a low sun, canyon from mid-distance, volcano, an open plain with a low sun and without, the harbour shore, the shore toward a low sun, high altitude, the harbour from the bay, open sea); no HUD; each logged as `terrain view N NAME` |
+  | `scenes=100,320` and `hold=600` | plays to each of these seconds of the mission and holds the picture there for that many seconds (12), for measuring and screenshots of the same frame |
+  | `swap=60` | during a hold, turns the occlusion (or `trial=`) on and off every that many seconds, logged as `swap: on/off` |
+  | `occlusion=0` | draws what the island hides too |
+  | `trial=N` | a change being tried (render::SetTrial): 1 leaves the bloom out |
 
   Each mission logs its `seed XXXXXXXX` and its weather on the serial port.
+- `make trace` builds a trace build, `build/RedBaboonTrace/default.xbe` (its objects in `build/xodk_trace/`;
+  `TRACE=1` with `iso` or `xemu` does the same): its first line says `(trace build)`, it logs XODK's frame statistics
+  (§5), and everything it prints to the debug output also goes to `log.txt` in its folder of saves
+  (`E:\UDATA\<title ID>\log.txt`, beside the dashboard's saves but not one itself; the latest run, up to 4 MB (about three hours of autoplay),
+  flushed after each line, made anew at each start, so it never takes more of the disk), to fetch over FTP after a run
+  on a console with no debugger attached. A release build (`make`) writes no file and keeps no frame statistics.
+- `make profile_build` builds `build/RedBaboonProfile/default.xbe`, for XODK's profiler (`xodk profile capture`): the
+  frame statistics of a trace build, and no file written on the console.
+- Play-testing (XODK's `xodk pad`): the game prints `RedBaboon: ready, on the ... screen` once it reads the controller
+  after the loading reel, and `RedBaboon: screen: NAME` at each screen change, so a script can wait for them
+  (`xodk log --until "RedBaboon: ready"`).
 - `make gpu_model [ARGS=...]` plays the autoplay mission on the host through the real renderer over a model of the
   NV2A's GL (tools/gpu_model): triangles in and out of view, back-facing and tiny, indices, vertices through the
   post-transform cache, vertex program length, pixels shaded and passed, and the GPU ms each stage costs (vertex
@@ -582,7 +630,7 @@ Interface: `content/content.h`. All meshes and textures are generated by code at
   its heaviest frame came close to the 1.6's heaviest stage times (props 11.9 ms against 12.9, terrain 9.0 against
   8.8, reflection 4.5 against 5.6, sea 3.3 against 3.8); it is a guide, not a measurement.
 - `make test` builds and runs the host tests (flight model, headless mission simulation, supply crates, seed parser,
-  difficulty levels, settings file)
+  difficulty levels, settings file, what the island hides)
   with the null renderer and null audio device; `make preview` and `make audio_render` export the content and the
   sound for checking by eye and ear.
 - C++ style: docs/cpp_style.md.

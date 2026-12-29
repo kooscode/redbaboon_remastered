@@ -32,4 +32,9 @@ int CountVertexTransforms(const uint16_t* indices, int count, int cacheSize);
 std::vector<std::vector<uint16_t>> SplitIntoChunks(const std::vector<Vertex>& vertices,
                                                    const std::vector<uint16_t>& indices);
 
+// The cone a triangle list's faces (counter-clockwise from the front) point within: its axis, and the cosine and sine
+// of its half angle; a cosine of 0 when it is as wide as a half space.
+void FacingCone(const std::vector<Vertex>& vertices, const std::vector<uint16_t>& indices, Vec3& axis, float& cosine,
+                float& sine);
+
 } // namespace render

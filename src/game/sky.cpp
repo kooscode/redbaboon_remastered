@@ -13,6 +13,7 @@ constexpr int CLOUD_CLUSTERS = 30;
 constexpr float CLOUD_DRAW_RANGE = 6800.0f;
 constexpr int HORIZON_BANKS = 22;
 constexpr float HORIZON_DISTANCE = 5600.0f;
+constexpr float SEA_EDGE = 16000.0f; // the sea mesh reaches this far (content/terrain.cpp, SEA_EXTENT)
 constexpr int CIRRUS_SHEETS = 10;
 constexpr float CIRRUS_HEIGHT = 3600.0f;
 constexpr int MAX_WISPS = 40;
@@ -51,7 +52,7 @@ float cirrusSize[CIRRUS_SHEETS];
 
 // Draw buffers.
 render::Billboard boards[MAX_PUFFS];
-render::Billboard bankBoards[HORIZON_BANKS + CIRRUS_SHEETS];
+render::Billboard cirrusBoards[CIRRUS_SHEETS];
 render::Streak wisps[MAX_WISPS];
 
 // The camera's cloud state: how deep in cloud (0..1, smoothed), the cloud's colour there, and the flare's and the
@@ -252,45 +253,90 @@ void ResetClouds()
 
 // --- Drawing
 
+// The horizon banks: standing upright on the horizon however the camera banks, their feet dissolving into the haze over
+// the sea (cut by the sea they would end in a hard line). They keep their distance from the camera wherever it flies.
+static void DrawBanks(const render::Camera& camera)
+{
+    constexpr int ROWS = 3;
+    constexpr int VERTICES = ROWS * 2;
+    constexpr int INDICES = (ROWS - 1) * 6;
+    constexpr float HAZE_SHARE = 0.34f; // of a bank's size, the height its feet fade in over
+    static Vertex vertices[HORIZON_BANKS * VERTICES];
+    static uint16_t indices[HORIZON_BANKS * INDICES];
+    const SkyLight& sky = CurrentSky();
+    Vec3 sun = SunDirection();
+    Vec3 sunFlat = Normalize(Vec3(sun.x, 0.0f, sun.z));
+    // At night the far clouds sink into the blue of the sky behind them (their texture is the golden hour's).
+    Vec3 tint = Mul(sky.cloudLight, Lerp(Vec3(1.0f, 1.0f, 1.0f), Vec3(0.62f, 0.78f, 1.12f), sky.night));
+    float alpha = Lerp(0.85f, 0.60f, sky.night);
+    // Where the sea's far edge shows at the banks' distance: they stand on it. (From high up that is near the camera's
+    // own height, and a bank standing at the sea's level would be covered by it.)
+    float horizon = std::max(camera.position.y, 0.0f) * (1.0f - HORIZON_DISTANCE / SEA_EDGE);
+    int vertexCount = 0;
+    int indexCount = 0;
+    for (const Bank& b : banks) {
+        Vec3 direction(sinf(b.azimuth), 0.0f, cosf(b.azimuth));
+        Vec3 middle = camera.position + direction * HORIZON_DISTANCE;
+        middle.y = horizon + b.lift;
+        if (!SphereVisible(camera, middle, b.size))
+            continue;
+        // Toward the sun the banks are backlit (dark cores, bright rims in the texture), away from it they catch
+        // the warm light.
+        float toward = Dot(direction, sunFlat);
+        Vec3 color = Lerp(Vec3(0.86f, 0.78f, 0.70f), Vec3(0.70f, 0.60f, 0.52f), Clamp(toward, 0.0f, 1.0f));
+        uint32_t whole = ColorOf(Mul(color, tint), alpha);
+        float top = b.lift + b.size * 0.5f;
+        const float heights[ROWS] = {top, b.size * HAZE_SHARE, 0.0f};
+        Vec3 right = Vec3(-direction.z, 0.0f, direction.x) * (b.size * 0.5f);
+        float u = static_cast<float>(b.frame % 2) * 0.5f;
+        float v = static_cast<float>(b.frame / 2) * 0.5f;
+        int first = vertexCount;
+        for (int row = 0; row < ROWS; row++) {
+            for (int side = 0; side < 2; side++) {
+                Vertex& vertex = vertices[vertexCount++];
+                Vec3 at = side == 0 ? middle - right : middle + right;
+                vertex = {at.x, horizon + heights[row], at.z, 0.0f, 1.0f, 0.0f, u + side * 0.5f,
+                          v + (top - heights[row]) / b.size * 0.5f, row == ROWS - 1 ? whole & 0x00FFFFFFu : whole};
+            }
+        }
+        for (int row = 0; row < ROWS - 1; row++) {
+            for (int corner : {0, 1, 3, 0, 3, 2})
+                indices[indexCount++] = static_cast<uint16_t>(first + row * 2 + corner);
+        }
+    }
+    if (indexCount == 0)
+        return;
+    render::Material material;
+    material.texture = assets.clouds;
+    material.unlit = true;
+    material.blend = render::Blend::ALPHA;
+    material.cullBackFaces = false;
+    material.fog = false;
+    material.environmentLight = false;
+    render::DrawDynamicMesh(vertices, vertexCount, indices, indexCount, MatIdentity(), material);
+}
+
 void DrawSkyLayers(const render::Camera& camera)
 {
     // Horizon banks, kept at their distance from the camera wherever it flies (as far as the sky), and the cirrus,
     // fixed in the world high above. Neither is fogged: the fog colour is the sky they stand in. Both take the time
     // of day's cloud light; the overcast hides the cirrus.
     const SkyLight& sky = CurrentSky();
-    Vec3 sun = SunDirection();
-    Vec3 sunFlat = Normalize(Vec3(sun.x, 0.0f, sun.z));
     int count = 0;
-    for (const Bank& b : banks) {
-        Vec3 direction(sinf(b.azimuth), 0.0f, cosf(b.azimuth));
-        render::Billboard& board = bankBoards[count++];
-        board.position = camera.position + direction * HORIZON_DISTANCE;
-        board.position.y = b.lift;
-        board.size = b.size;
-        board.rotation = 0.0f;
-        board.frame = b.frame;
-        // Toward the sun the banks are backlit (dark cores, bright rims in the texture), away from it they catch
-        // the warm light.
-        float toward = Dot(direction, sunFlat);
-        Vec3 color = Lerp(Vec3(0.86f, 0.78f, 0.70f), Vec3(0.70f, 0.60f, 0.52f), Clamp(toward, 0.0f, 1.0f));
-        board.color = ColorOf(Mul(color, sky.cloudLight), 0.85f);
-    }
-    if (count > 0) {
-        render::DrawBillboards(assets.clouds, 2, 2, bankBoards, count, render::Blend::ALPHA, 0.0f, false);
-    }
+    DrawBanks(camera);
     float cirrusAlpha = 1.0f - CurrentWeather().overcast;
     if (assets.cirrus == render::NO_TEXTURE || cirrusAlpha < 0.05f)
         return;
     count = 0;
     for (int i = 0; i < CIRRUS_SHEETS; i++) {
-        render::Billboard& board = bankBoards[count++];
+        render::Billboard& board = cirrusBoards[count++];
         board.position = cirrus[i];
         board.size = cirrusSize[i];
         board.rotation = i * 0.7f;
         board.frame = 0;
         board.color = WithAlpha(Lit(0x48FFF2E0, sky.cloudLight), cirrusAlpha);
     }
-    render::DrawBillboards(assets.cirrus, 1, 1, bankBoards, count, render::Blend::ALPHA, 0.0f, false);
+    render::DrawBillboards(assets.cirrus, 1, 1, cirrusBoards, count, render::Blend::ALPHA, 0.0f, false);
 }
 
 void DrawClouds(const render::Camera& camera)

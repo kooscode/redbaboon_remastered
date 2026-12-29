@@ -456,6 +456,17 @@ const FrameWork& LastFrame()
     return lastFrame;
 }
 
+uint64_t LastDepthHash()
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (float depth : gl.targets[0].depth) {
+        uint32_t bits = 0;
+        memcpy(&bits, &depth, sizeof(bits));
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    return hash;
+}
+
 int FramesEnded()
 {
     return framesEnded;

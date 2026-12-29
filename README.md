@@ -1,6 +1,11 @@
 # RedBaboon Remastered
 
 <p align="center">
+  <a href="https://discord.gg/8zApSbvTpZ"><img src="docs/images/discord_oxos_xodk.png" width="112" alt="OXOS and XODK"></a>
+  <br><b><a href="https://discord.gg/8zApSbvTpZ">Join the OXOS and XODK Discord server</a></b>
+</p>
+
+<p align="center">
   <img src="docs/images/remaster_real_xbox.jpg" width="720" alt="RedBaboon Remastered: a sunset dogfight at 720p, captured from a real Xbox">
   <br><sub>A sunset dogfight at 720p, captured from a real Xbox.</sub>
 </p>
@@ -125,13 +130,13 @@ The full list is in [docs/design.md](docs/design.md) §3; the game shows it too,
 
 ## Building
 
-The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.1,
+The game builds with plain GNU make against the [XODK](https://github.com/kooscode/xodk) SDK as released: version 0.1.14,
 from [XODK's releases](https://github.com/kooscode/xodk/releases). It needs LLVM 21 (on Ubuntu 26.04:
 `sudo apt install clang-21 lld-21 llvm-21`). Once:
 
 ```sh
 git submodule update --init   # OXOS, for the xemu rig
-make                          # the first build downloads XODK 0.1.1 into third_party/xodk_sdk, checks it, then builds
+make                          # the first build downloads XODK 0.1.14 into third_party/xodk_sdk, checks it, then builds
 ```
 
 The download uses `curl`, or `gh` with your GitHub login when that fails; with the zip already at hand,
@@ -174,6 +179,9 @@ to the painted one. `build/preview/portrait.png` and `portrait_16bit.png` show w
   `seed=fixed` in it gives the same mission every run, `weather=storm` and `time=90` a weather and a time of day,
   `difficulty=easy` a difficulty (HARD without it) ([docs/design.md](docs/design.md) §9).
 - **Frame readout:** hold both triggers and click the right stick for the frame, submit and swap times in a corner.
+- **Trace build:** `make trace` builds `build/RedBaboonTrace/default.xbe`, which keeps its latest run's log in
+  `E:\UDATA\52420001\log.txt` on the console (up to 4 MB, made anew each start), with a `render: frames:` line every
+  5 s (frame, CPU and GPU time by pass, free memory). A plain `make` writes no log file ([docs/design.md](docs/design.md) §9).
 
 ## Source layout
 

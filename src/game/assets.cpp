@@ -4,6 +4,8 @@
 // Also makes the game's own tracer ribbon texture, and keeps the landmarks the mission needs.
 #include "game/world.h"
 
+#include <string.h>
+
 #include <algorithm>
 #include <chrono>
 #include <unordered_map>
@@ -84,9 +86,12 @@ static void SetMorphTargets(MeshData& tile, int side, float distance)
     }
 }
 
+// How far a coarse tile's skirts hang: more than two neighbouring levels of detail differ by on the steepest ridges.
+constexpr float SKIRT_DEPTH = 120.0f;
+
 // A coarser version of a terrain tile for distant drawing (`step` 2: half resolution, 4: a quarter). Content's
 // tiles start with an (n+1) x (n+1) grid of vertices, row by row; this keeps every step-th vertex and hangs a
-// two-sided 30 m skirt from all four edges (the cracks against finer tiles are hidden behind it). Returns an empty
+// two-sided skirt (SKIRT_DEPTH) from all four edges (the cracks against finer tiles are hidden behind it). Returns an empty
 // mesh when the tile is already coarse. The skirts' triangles come after the surface's `surfaceIndices`.
 static MeshData MakeTileLod(const MeshData& full, int step, int& surfaceIndices)
 {
@@ -116,7 +121,7 @@ static MeshData MakeTileLod(const MeshData& full, int step, int& surfaceIndices)
     surfaceIndices = static_cast<int>(lod.indices.size());
     // Half resolution blends into a quarter before the quarter takes over; a quarter is the coarsest.
     SetMorphTargets(lod, side, step == 2 ? TILE_FAR_DISTANCE : 0.0f);
-    // Skirts: for each edge, a strip from each pair of edge vertices down 30 m, both faces, following the edge's
+    // Skirts: for each edge, a strip from each pair of edge vertices down, both faces, following the edge's
     // blend.
     for (int edge = 0; edge < 4; edge++) {
         for (int k = 0; k < half; k++) {
@@ -129,10 +134,10 @@ static MeshData MakeTileLod(const MeshData& full, int step, int& surfaceIndices)
             uint16_t base = static_cast<uint16_t>(lod.vertices.size());
             Vertex low0 = lod.vertices[top0];
             Vertex low1 = lod.vertices[top1];
-            low0.py -= 30.0f;
-            low1.py -= 30.0f;
-            low0.u -= 30.0f;
-            low1.u -= 30.0f;
+            low0.py -= SKIRT_DEPTH;
+            low1.py -= SKIRT_DEPTH;
+            low0.u -= SKIRT_DEPTH;
+            low1.u -= SKIRT_DEPTH;
             lod.vertices.push_back(low0);
             lod.vertices.push_back(low1);
             uint16_t b0 = base;
@@ -228,10 +233,38 @@ static void LoadStep(const char* what)
     platform::Log(line);
 }
 
+// For each triangle of a terrain mesh, whether the ground under it has no rock (`rock`: the island map's texels with
+// some), counting the texels around it that its texture's filter may reach.
+static std::vector<uint8_t> WithoutRock(const MeshData& mesh, const std::vector<uint8_t>& rock, int side)
+{
+    constexpr int BORDER = 5;
+    float size = assets.terrain->size;
+    float scale = static_cast<float>(side) / size;
+    auto texel = [&](float metres) {
+        return static_cast<int>(floorf((metres + size * 0.5f) * scale));
+    };
+    std::vector<uint8_t> without(mesh.indices.size() / 3, 0);
+    for (size_t t = 0; t < without.size(); t++) {
+        const Vertex& a = mesh.vertices[mesh.indices[t * 3]];
+        const Vertex& b = mesh.vertices[mesh.indices[t * 3 + 1]];
+        const Vertex& c = mesh.vertices[mesh.indices[t * 3 + 2]];
+        int x0 = std::max(texel(fminf(a.px, fminf(b.px, c.px))) - BORDER, 0);
+        int x1 = std::min(texel(fmaxf(a.px, fmaxf(b.px, c.px))) + BORDER, side - 1);
+        int z0 = std::max(texel(fminf(a.pz, fminf(b.pz, c.pz))) - BORDER, 0);
+        int z1 = std::min(texel(fmaxf(a.pz, fmaxf(b.pz, c.pz))) + BORDER, side - 1);
+        bool found = false;
+        for (int z = z0; z <= z1 && !found; z++)
+            found = memchr(rock.data() + static_cast<size_t>(z) * side + x0, 1,
+                           static_cast<size_t>(x1 - x0 + 1)) != nullptr;
+        without[t] = found ? 0 : 1;
+    }
+    return without;
+}
+
 // The terrain tiles, gathered into blocks of BLOCK_TILES x BLOCK_TILES: three meshes a block, its tiles at full, half
 // and quarter resolution, each tile a part (the coarser ones' surface a part and their skirts the next: the sea's
 // reflection needs no skirts), so the tiles drawn of a block go in a few draws.
-static void LoadTerrainBlocks(ProgressFunction progress)
+static void LoadTerrainBlocks(ProgressFunction progress, const std::vector<uint8_t>& rock, int rockSide)
 {
     assets.tileCount = std::min(content::TerrainTileCount(), MAX_TILES);
     int side = static_cast<int>(lroundf(sqrtf(static_cast<float>(assets.tileCount))));
@@ -277,7 +310,7 @@ static void LoadTerrainBlocks(ProgressFunction progress)
             assets.tileCenter[i] = content::TerrainTileCenter(i);
             assets.tileRadius[i] = content::TerrainTileRadius(i);
         }
-        assets.terrainBlock[block] = render::CreateMesh(mesh, false, partStarts);
+        assets.terrainBlock[block] = render::CreateTerrainMesh(mesh, partStarts, WithoutRock(mesh, rock, rockSide));
         // A tile that is coarse already (far under the sea) has no coarser versions (-1): it is its own.
         for (int level = 0; level < 2; level++) {
             MeshData coarse;
@@ -292,7 +325,9 @@ static void LoadTerrainBlocks(ProgressFunction progress)
                 append(coarse, starts, lods[level][k]);
                 starts.push_back(starts.back() + surfaces[level][k]);
             }
-            render::MeshId id = starts.empty() ? render::NO_MESH : render::CreateMesh(coarse, false, starts);
+            render::MeshId id = render::NO_MESH;
+            if (!starts.empty())
+                id = render::CreateTerrainMesh(coarse, starts, WithoutRock(coarse, rock, rockSide));
             (level == 0 ? assets.terrainBlockHalf : assets.terrainBlockFar)[block] = id;
         }
     }
@@ -302,15 +337,27 @@ static void LoadLevel(ProgressFunction progress)
 {
     LoadStep("start");
     assets.terrain = &content::BuildTerrain();
+    render::SetTerrainOccluder(assets.terrain->heights.data(), assets.terrain->resolution, assets.terrain->size,
+                               TILE_LOD_DISTANCE, TILE_FAR_DISTANCE, content::TERRAIN_CLIFF_PUSH);
     MakeLoadingMap(*assets.terrain);
     LoadStep("height field and survey map");
     // The terrain's textures first, while the most memory is free (the island map's mip chain is about 5 MB until
     // it is compressed on upload).
-    assets.terrainIsland = render::CreateTexture(content::MakeTerrainIslandMap(), true, false, true, false);
+    // Where the island map has rock, kept until the terrain's triangles are sorted by it.
+    std::vector<uint8_t> rock;
+    int rockSide = 0;
+    {
+        ImageData island = content::MakeTerrainIslandMap();
+        rockSide = island.width;
+        rock.resize(island.pixels.size());
+        for (size_t i = 0; i < rock.size(); i++)
+            rock[i] = (island.pixels[i] >> 24) != 0 ? 1 : 0;
+        assets.terrainIsland = render::CreateTexture(island, true, false, true, false, false);
+    }
     LoadStep("island map");
-    assets.terrainGround = render::CreateTexture(content::MakeTerrainGroundDetail(), true, true, true, false);
+    assets.terrainGround = render::CreateTexture(content::MakeTerrainGroundDetail(), true, true, true, false, false);
     LoadStep("ground detail");
-    assets.terrainRock = render::CreateTexture(content::MakeTerrainRockDetail(), true, true, true, false);
+    assets.terrainRock = render::CreateTexture(content::MakeTerrainRockDetail(), true, true, true, false, false);
     LoadStep("rock detail");
     assets.volcano = content::VolcanoCraterPosition();
     assets.harbour = content::HarbourPosition();
@@ -318,7 +365,8 @@ static void LoadLevel(ProgressFunction progress)
     assets.pirateBase = content::PirateBasePosition();
     assets.lighthouseLamp = content::LighthouseLampPosition();
     assets.canyonArch = content::CanyonArchPosition();
-    LoadTerrainBlocks(progress);
+    LoadTerrainBlocks(progress, rock, rockSide);
+    std::vector<uint8_t>().swap(rock);
     LoadStep("terrain blocks");
     if (progress)
         progress("Palms", 0.45f);
@@ -476,7 +524,7 @@ bool LoadAssets(ProgressFunction progress)
     assets.clouds = render::CreateTexture(content::MakeCloudTexture(), true, false);
     assets.cirrus = render::CreateTexture(content::MakeCirrusTexture(), true, false);
     assets.cloudWisp = render::CreateTexture(content::MakeCloudWispTexture(), true, false);
-    assets.seaWaves = render::CreateTexture(content::MakeSeaNormalMap(), true, true, true);
+    assets.seaWaves = render::CreateTexture(content::MakeSeaNormalMap(), true, true, true, true, false);
     LoadStep("world textures");
     assets.torchCount = std::min(content::TorchCount(), MAX_TORCHES);
     for (int i = 0; i < assets.torchCount; i++)

@@ -6,7 +6,8 @@
 //   --sky        an autoplay.txt line: weather=storm, time=90, terrainviews=1, difficulty=easy, ...
 //   --every      model one frame in N (default 10); the others are drawn and counted by the renderer only
 //   --from       start modelling S seconds into the mission (default 0); --seconds: stop there (default the mission)
-//   --csv        a line per modelled frame: mission time and each stage's GPU ms
+//   --csv        a line per modelled frame: mission time, each stage's GPU ms and a hash of the depth buffer (the same
+//                for occlusion=0: what the island hides is all that is left out)
 //   --log        the game's debug log on stdout too
 #include "gpu_model.h"
 
@@ -167,6 +168,7 @@ int main(int argc, char** argv)
     game::ApplySettings(settings);
     game::AutoplaySettings autoplay =
         game::ParseAutoplaySettings(options.autoplay.c_str(), static_cast<int>(options.autoplay.size()));
+    render::SetOcclusion(autoplay.occlusion);
     game::OverrideSky(autoplay);
     game::SetTerrainViews(autoplay.terrainViews);
     game::SetDifficulty(autoplay.difficulty);
@@ -176,7 +178,7 @@ int main(int argc, char** argv)
         fprintf(csv, "time,total");
         for (int i = 0; i < render::STAGE_COUNT; i++)
             fprintf(csv, ",%s", render::StageName(static_cast<render::Stage>(i)));
-        fprintf(csv, "\n");
+        fprintf(csv, ",depth\n");
     }
     int last = static_cast<int>(options.seconds * STEPS_PER_SECOND);
     for (int step = 0; step < last && game::MissionOutcome() == game::Outcome::PLAYING; step++) {
@@ -207,7 +209,7 @@ int main(int argc, char** argv)
             fprintf(csv, "%.2f,%.3f", time, ms);
             for (const gpu_model::StageWork& stage : f.stages)
                 fprintf(csv, ",%.3f", stage.gpuMs);
-            fprintf(csv, "\n");
+            fprintf(csv, ",%016llx\n", static_cast<unsigned long long>(gpu_model::LastDepthHash()));
         }
     }
     if (csv != nullptr)

@@ -53,8 +53,15 @@ enum class Screen {
     CONTROLS,         // the controls diagram, from the pause menu
     OPTIONS,          // the options menu, from the title or the pause menu
     QUITTING,         // BACK on the title: fades out, then returns to the dashboard
+    SCENE,            // autoplay.txt's scenes=: the mission stopped at a moment, drawn still
     SOUND_CHECK,      // autoplay.txt's soundcheck=1: the audio's sound check over a still title scene
 };
+
+// The screens' names for the log, in Screen's order.
+constexpr const char* SCREEN_NAMES[] = {"title", "briefing", "playing", "paused", "results", "defeat", "demo",
+                                        "autoplay", "autoplay results", "autoplay briefing", "controls", "options",
+                                        "quitting", "scene", "sound check"};
+static_assert(sizeof(SCREEN_NAMES) / sizeof(SCREEN_NAMES[0]) == static_cast<size_t>(Screen::SOUND_CHECK) + 1);
 
 struct App {
     Screen screen = Screen::TITLE;
@@ -72,6 +79,9 @@ struct App {
     render::FrameStats statsSum;      // the renderer's counters added up over that time, by stage
     render::FrameStats statsHeaviest; // and the frame in it with the longest submit and GPU wait
     game::AutoplaySettings autoplay; // autoplay.txt's settings (a fixed seed for test runs)
+    int scene = 0;            // the still scene being shown (autoplay.txt's scenes=)
+    bool sceneSwap = true;    // which side of autoplay.txt's swap= it shows
+    float sceneTime = 0.0f;   // and for how long, in seconds
     uint32_t missions = 0;    // missions started (mixed into the clock seed)
     Screen optionsFrom = Screen::TITLE; // where the options menu returns to
     bool debugReadout = false; // the hidden frame-time readout (both triggers held, right stick clicked)
@@ -206,6 +216,26 @@ void ToMission(Screen screen)
     game::SetDifficulty(MissionDifficulty(screen));
     game::StartMission(MissionSeed());
     Go(screen);
+}
+
+// Autoplay's still scenes (AutoplaySettings.scenes): flies the mission to the current one's moment at once, undrawn.
+// Going on from the scene before it, or anew for the first.
+void ToScene()
+{
+    if (app.scene == 0) {
+        game::SetDifficulty(MissionDifficulty(Screen::AUTOPLAY));
+        game::StartMission(MissionSeed());
+    }
+    int from = app.scene > 0 ? app.autoplay.scenes[app.scene - 1] : 0;
+    int steps = static_cast<int>((app.autoplay.scenes[app.scene] - from) / game::STEP + 0.5f);
+    for (int i = 0; i < steps; i++)
+        game::UpdateMission(game::AutopilotInput(), game::STEP);
+    game::PauseMission();
+    app.sceneTime = 0.0f;
+    char line[64];
+    snprintf(line, sizeof(line), "scene %d at %d s", app.scene, app.autoplay.scenes[app.scene]);
+    DebugLine(line);
+    Go(Screen::SCENE);
 }
 
 // The sound check: the title scene held still and silent (its planes' engines off), the audio's sequence over it.
@@ -398,6 +428,25 @@ void Frame(const input::State& pad, float dt)
         if (app.screenTime > AUTOPLAY_BRIEFING_TIME)
             ToMission(Screen::AUTOPLAY);
         break;
+    case Screen::SCENE:
+        // (Longer frames are clamped, so the jump to the scene does not count.)
+        app.sceneTime += dt;
+        if (app.autoplay.swap > 0) {
+            bool on = static_cast<int>(app.sceneTime) / app.autoplay.swap % 2 == 0;
+            if (on != app.sceneSwap) {
+                app.sceneSwap = on;
+                if (app.autoplay.trial)
+                    render::SetTrial(on ? app.autoplay.trial : 0);
+                else
+                    render::SetOcclusion(on);
+                DebugLine(on ? "swap: on" : "swap: off");
+            }
+        }
+        if (app.sceneTime >= static_cast<float>(app.autoplay.hold)) {
+            app.scene = (app.scene + 1) % app.autoplay.sceneCount;
+            ToScene();
+        }
+        break;
     case Screen::SOUND_CHECK:
         if (!audio::StepSoundCheck(app.screenTime)) {
             DebugLine("sound check done");
@@ -437,6 +486,7 @@ void Step(const input::State& pad)
         break;
     case Screen::PAUSED:
     case Screen::CONTROLS:
+    case Screen::SCENE:
     case Screen::SOUND_CHECK:
         break;
     case Screen::OPTIONS:
@@ -473,6 +523,9 @@ void Draw(float alpha)
     case Screen::PLAYING:
     case Screen::AUTOPLAY:
         game::DrawMission(alpha);
+        break;
+    case Screen::SCENE:
+        game::DrawMission(1.0f);
         break;
     case Screen::DEMO:
         game::DrawMission(alpha);
@@ -645,6 +698,8 @@ bool ReadAutoplay()
     game::OverrideSky(app.autoplay);
     game::SetTerrainViews(app.autoplay.terrainViews);
     render::SetGpuProfile(app.autoplay.gpuProfile);
+    render::SetOcclusion(app.autoplay.occlusion);
+    render::SetTrial(app.autoplay.trial);
     if (app.autoplay.gpuProfile)
         DebugLine("gpu profile: the GPU finishes each draw before the next (stage gpu ms and pixels)");
     if (app.autoplay.seedSet) {
@@ -662,11 +717,18 @@ void RunLoadingScreen(std::thread& inputThread)
 {
     constexpr float DISSOLVE_TIME = 1.4f;
     constexpr float LOADING_UPLOAD_MS = 10.0f;
-    std::thread loader(LoadInBackground);
+    // The content loads once the start's transition (from the dashboard's last frame) has played and freed its render
+    // targets, 7.2 MB at 720p: the loaded content leaves too little room beside them.
+    std::thread loader;
+    bool loaderStarted = false;
     Uint64 start = SDL_GetTicksNS();
     Uint64 last = start;
     float dissolveStart = -1.0f;
     for (;;) {
+        if (!loaderStarted && !render::StartTransitionPlaying()) {
+            loader = std::thread(LoadInBackground);
+            loaderStarted = true;
+        }
         render::ServiceUploads(LOADING_UPLOAD_MS);
         Uint64 now = SDL_GetTicksNS();
         float time = static_cast<float>(now - start) / 1e9f;
@@ -687,6 +749,8 @@ void RunLoadingScreen(std::thread& inputThread)
             if (autoplay && app.autoplay.soundCheck) {
                 DebugLine("sound check");
                 ToSoundCheck();
+            } else if (autoplay && app.autoplay.sceneCount > 0) {
+                ToScene();
             } else if (autoplay) {
                 DebugLine("autoplay");
                 ToAutoplayBriefing();
@@ -718,7 +782,13 @@ void RunLoadingScreen(std::thread& inputThread)
 int main()
 {
     char start[48];
+#ifdef REDBABOON_PROFILE
+    snprintf(start, sizeof(start), "start, version %s (profile build)", VERSION);
+#elif defined(REDBABOON_TRACE)
+    snprintf(start, sizeof(start), "start, version %s (trace build)", VERSION);
+#else
     snprintf(start, sizeof(start), "start, version %s", VERSION);
+#endif
     DebugLine(start);
     platform::Settings settings = platform::LoadSettings();
     if (!render::Init(settings)) {
@@ -741,6 +811,11 @@ int main()
     game::ApplySettings(settings);
     RunLoadingScreen(inputThread);
     game::ReleaseIntroArt();
+    // For play-testing (xodk pad): from here the game reads the pads, and each screen it goes to is logged.
+    char ready[64];
+    snprintf(ready, sizeof(ready), "ready, on the %s screen", SCREEN_NAMES[static_cast<int>(app.screen)]);
+    DebugLine(ready);
+    Screen logged = app.screen;
 
     float accumulator = 0.0f;
     Uint64 frequency = SDL_GetPerformanceFrequency();
@@ -780,9 +855,16 @@ int main()
             Step(stepPad);
             accumulator -= game::STEP;
         }
+        if (app.screen != logged) {
+            logged = app.screen;
+            char line[64];
+            snprintf(line, sizeof(line), "screen: %s", SCREEN_NAMES[static_cast<int>(logged)]);
+            DebugLine(line);
+        }
         audio::Update(dt);
         Draw(accumulator / game::STEP);
-        if (app.screen == Screen::AUTOPLAY || app.screen == Screen::AUTOPLAY_RESULTS)
+        if (app.screen == Screen::AUTOPLAY || app.screen == Screen::AUTOPLAY_RESULTS ||
+            app.screen == Screen::SCENE)
             LogFrameStats(dt);
     }
     return 0;

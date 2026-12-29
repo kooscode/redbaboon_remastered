@@ -29,8 +29,10 @@ constexpr TextureId NO_TEXTURE = -1;
 // compressAlpha: compress one with alpha too (DXT5: normal maps with gloss, soft-edged atlases).
 // alphaWeighted: the mip chain averages colour weighted by alpha (cut-out edges do not darken); false for textures
 // whose alpha is data of its own (the terrain's maps), so each channel averages on its own.
+// blendMips: false takes each pixel from its nearest mip level instead of blending two (half the texture cost where
+// several textures meet: the terrain); only for textures that show no line where the level changes.
 TextureId CreateTexture(const ImageData& image, bool mipmaps, bool wrap, bool compressAlpha = false,
-                        bool alphaWeighted = true);
+                        bool alphaWeighted = true, bool blendMips = true);
 
 // Gives a texture's memory back (main thread, between frames; nothing drawn after may use it). For textures of one
 // screen only (the loading screen's portrait); the id is not reused.
@@ -45,6 +47,10 @@ MeshId CreateMesh(const MeshData& mesh, bool tangents = false);
 constexpr int MAX_PARTS = 32;
 constexpr uint32_t ALL_PARTS = 0xFFFFFFFFu;
 MeshId CreateMesh(const MeshData& mesh, bool tangents, const std::vector<int>& partStarts);
+// A terrain mesh (DrawTerrain) with parts. groundOnly: for each triangle, whether the island map has no rock anywhere
+// on it (its alpha 0 there and a few texels around), so it is lit without the rock's textures, to the same colours.
+MeshId CreateTerrainMesh(const MeshData& mesh, const std::vector<int>& partStarts,
+                         const std::vector<uint8_t>& groundOnly);
 
 // A coarser copy of a mesh for the sea's reflection (a blurred, wobbling mirror needs no detail): draws of `mesh`
 // use `coarse` there. Any thread, after both are made.
@@ -222,6 +228,12 @@ void DrawDynamicMesh(const Vertex* vertices, int vertexCount, const uint16_t* in
 // TERRAIN_MORPH_SHARE of that distance.
 constexpr float TERRAIN_MORPH_SHARE = 0.25f;
 
+// The island's height field, for leaving out what it hides: resolution x resolution heights over [-size / 2, size / 2]
+// in X and Z (copied), drawn at half and at a quarter of its resolution from these distances on, its vertices moved
+// aside by up to `push` metres. Called once, on any thread.
+void SetTerrainOccluder(const float* heights, int resolution, float size, float halfDistance, float quarterDistance,
+                        float push);
+
 struct TerrainMaterial {
     TextureId islandMap = NO_TEXTURE;
     TextureId groundDetail = NO_TEXTURE;
@@ -371,9 +383,13 @@ constexpr uint32_t INK = 0xFF1A1410;
 void DrawTextShadow(float x, float y, float scale, uint32_t color, const char* text, uint32_t shadow = INK);
 
 // Ends the frame: the draws recorded since BeginFrame go to the GPU (the 3D scene in two depth ranges, near and far,
-// so 16-bit depth stays precise from the cockpit to the horizon, then the overlay), and the frame is shown at a
+// so depth stays precise from the cockpit to the horizon, then the overlay), and the frame is shown at a
 // vertical blank (never tears, never shows a half-drawn frame).
 void EndFrame();
+
+// The start's transition (from the previous title's last frame, the dashboard's or this game's own before a restart,
+// into the loading reel) is still playing: its render targets hold 7.2 MB at 720p until it ends, about 1.2 s in.
+bool StartTransitionPlaying();
 
 // What the draws recorded from now on belong to, for the frame's counters by stage (FrameStats.stages). The game
 // sets it before each part of the world; BeginFrame starts at OTHER. REFLECTION is not set by the game: it holds
@@ -415,6 +431,11 @@ Stage PlayingStage();
 // counts its pixels with an occlusion query, so StageStats.gpuMs and pixels are the GPU's own time and fill by stage.
 // The frame rate drops while it is on (the processor and the GPU take turns).
 void SetGpuProfile(bool on);
+// The renderer's shortcuts that change no pixel: what the island hides or what faces away is not drawn, ground without
+// rock is lit without the rock's textures. Off, to measure them and to check that.
+void SetOcclusion(bool on);
+// A change being tried out (nothing in between trials), to measure it against the picture without it.
+void SetTrial(int number);
 bool GpuProfile();
 
 // A stage's share of the frame: draws recorded (DrawMesh and the like), the GL draw calls they took (a mesh draws

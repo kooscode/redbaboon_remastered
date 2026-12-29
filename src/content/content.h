@@ -126,6 +126,9 @@ struct Terrain {
     Vec3 NormalAt(float x, float z) const;
 };
 
+// The farthest a tile's vertex stands aside of its place in the height field (steep faces only), in metres.
+constexpr float TERRAIN_CLIFF_PUSH = 4.5f;
+
 const Terrain& BuildTerrain();
 // The terrain as several meshes (tiles), so the renderer can draw what the camera sees.
 int TerrainTileCount();

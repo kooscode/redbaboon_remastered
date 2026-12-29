@@ -75,6 +75,16 @@ struct AutoplaySettings {
     bool gpuProfile = false;   // gpuprofile=1: the renderer measures the GPU's time and pixels by stage (render.h)
     // difficulty=easy, medium or hard; autoplay and the attract demo fly HARD without it, as before the setting.
     platform::Difficulty difficulty = platform::Difficulty::HARD;
+    // scenes=20,95,...: instead of flying on, autoplay stops the mission at each of these mission seconds in turn (the
+    // steps before it run at once, undrawn) and draws that frame, still, for `hold` seconds: the same pictures in every
+    // run, to measure and to compare.
+    static constexpr int MAX_SCENES = 16;
+    int sceneCount = 0;
+    int scenes[MAX_SCENES] = {};
+    int hold = 12;
+    int swap = 0;              // swap=8: a still scene goes this many seconds with occlusion, then as many without
+    int trial = 0;             // trial=N: swap= turns the change being tried (render::SetTrial) on and off instead
+    bool occlusion = true;     // occlusion=0: also draw what the island hides (render::SetOcclusion)
 };
 AutoplaySettings ParseAutoplaySettings(const char* text, int length);
 // Turns the terrain's still views on for the missions (autoplay recordings of the ground).
